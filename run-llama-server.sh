@@ -21,7 +21,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --bonsai: PrismML's ternary quants (PQ2_0, PTQ1_0) only load in their fork, so
 # Ternary-Bonsai runs as a single model on the fork's build instead of through the
 # router (sync-models.py keeps it out of the farm). Port 8081 lets it sit beside the
-# router on 8080. Sampling is the model card's thinking-mode set; for instruct mode
+# router on 9931. Sampling is the model card's thinking-mode set; for instruct mode
 # send temp 0.7, top_p 0.8, min_p 0, presence_penalty 1.5 per request. The GGUF has
 # no nextn tensors, so MTP drafts from the Qwen3.8-27B head beside it (blk.64, which
 # lines up with Bonsai's 64 blocks). Measured 2026-09-29, temp 1.0, tok/s:

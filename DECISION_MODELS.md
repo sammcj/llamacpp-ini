@@ -7,7 +7,7 @@ Decision models (GLiDE-27B, `vllm-d3-flash`, other "System One" models) score th
 ## Endpoint
 
 ```
-POST http://localhost:8080/v1/systemone
+POST http://localhost:9931/v1/systemone
 ```
 
 `model` is the router name, e.g. `Glide-27B-Q4_K_M`. The `-no-mmproj` twin works for text-only requests.
@@ -15,7 +15,7 @@ POST http://localhost:8080/v1/systemone
 ## Example
 
 ```bash
-curl -s localhost:8080/v1/systemone -H 'Content-Type: application/json' -d '{
+curl -s localhost:9931/v1/systemone -H 'Content-Type: application/json' -d '{
   "model": "Glide-27B-Q4_K_M",
   "state": {"ticket": "I was charged twice for order #4821 and the second charge is still pending.", "customer_tier": "gold"},
   "questions": {

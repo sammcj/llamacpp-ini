@@ -314,8 +314,10 @@ for patch in "${patches[@]}"; do
 done
 
 # Use the same cmake preset as the main repo's build.sh (untracked file, so the
-# worktree does not inherit it). Deliberately no `cmake --install`: the PR build
-# must not overwrite the master binaries in ~/.local.
+# worktree does not inherit it). The preset installs to ~/.local, where this build
+# is the only one: Llama.app runs ~/.local/bin/llama (`llama serve`) and only
+# accepts a real file at or above its pinned build number. Full build, because
+# `cmake --install` installs every target and fails on any that were not built.
 [[ -e "${WORKTREE}/CMakeUserPresets.json" ]] \
   || ln -s "${REPO}/CMakeUserPresets.json" "${WORKTREE}/CMakeUserPresets.json"
 
@@ -342,11 +344,13 @@ if sdk_path="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null)" && [[ -d "${sdk_
   sdk_opts+=(-DCMAKE_OSX_SYSROOT="${sdk_path}")
 fi
 
-echo "Building llama-server, llama-cli, llama-bench (preset: local)..."
+echo "Building all targets (preset: local)..."
 (cd "${WORKTREE}" && cmake --preset local "${ssl_opts[@]}" "${sdk_opts[@]}" >/dev/null) \
   || die "cmake configure failed"
-cmake --build "${WORKTREE}/build" --target llama-server llama-cli llama-bench -j \
+cmake --build "${WORKTREE}/build" -j \
   || die "build failed"
+cmake --install "${WORKTREE}/build" >/dev/null \
+  || die "install to ~/.local failed"
 
 echo "${marker_key} ${extra_states[*]}" > "${MARKER}"
 "${WORKTREE}/build/bin/llama-server" --version
@@ -362,4 +366,4 @@ done
 if [[ ${#closed_prs[@]} -gt 0 ]]; then
   echo "warning: CLOSED upstream but still carried: ${closed_prs[*]/#/#}" >&2
 fi
-echo "Done. The router picks this up via LLAMA_SERVER_BIN in samm-mbp.env."
+echo "Done. The router picks this up via LLAMA_SERVER_BIN in samm-mbp.env; Llama.app via ~/.local/bin/llama."
