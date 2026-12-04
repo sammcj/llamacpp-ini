@@ -669,6 +669,17 @@ def iter_ggufs(src: Path):
                     yield p
 
 
+# [*] keys folded into Llama.app's Hugging Face sections. Not the rest of [*]:
+# ctx-size would pin the app's memory-sized context, and the KV / speculation
+# keys are chosen per model by the app or by this script.
+HF_STAR_KEYS = (
+    "ctx-checkpoints",
+    "cache-ram",
+    "cache-reuse",
+    "reasoning-budget",
+    "reasoning-budget-message",
+)
+
 # Tags Llama.app writes itself, kept on its Hugging Face models.
 APP_TAGS = frozenset({"chat", "embedding"})
 
@@ -1246,16 +1257,25 @@ class Sync:
         dest = self.cfg.app_user_ini
         if not dest.parent.is_dir():
             return
-        # Hugging Face sections carry only their per-model keys, merged by the
-        # app into its own section: [*] is not folded in, so the app's
+        # Hugging Face sections are merged by the app into its own sections.
+        # Only the HF_STAR_KEYS subset of [*] is folded in, so the app's
         # memory-sized ctx-size (and its context picker) survive.
-        hf = "".join(f"\n[{m.name}]\n{section_body(m)}" for m in self.models if m.hf)
+        router = self.cfg.router_ini.read_text()
+        star = parse_ini(router).get("*", {})
+        shared = "".join(
+            f"{k.ljust(16)} = {star[k]}\n" for k in HF_STAR_KEYS if k in star
+        )
+        # Shared keys first: a model's own key (e.g. the ckpt tier's
+        # ctx-checkpoints) comes later and wins in the app's per-key merge.
+        hf = "".join(
+            f"\n[{m.name}]\n{shared}{section_body(m)}" for m in self.models if m.hf
+        )
         if hf:
             hf = (
-                "\n; --- Llama.app Hugging Face models: per-model keys only, merged\n"
-                "; into the app's own sections ---\n" + hf
+                "\n; --- Llama.app Hugging Face models: per-model keys plus a\n"
+                "; subset of [*], merged into the app's own sections ---\n" + hf
             )
-        dest.write_text(flatten_for_app(self.cfg.router_ini.read_text()) + hf)
+        dest.write_text(flatten_for_app(router) + hf)
         print(f"Llama.app preset: {dest}")
 
     def _summary(self) -> None:
