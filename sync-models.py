@@ -33,6 +33,16 @@ one generated section per model appended. When ~/.config/llama exists, the same
 sections (with [*] folded in) also go to Llama.app's models.user.ini. Nothing is copied, only symlinked;
 re-run whenever models change.
 
+Llama.app's own Hugging Face cache models (the sections of its generated
+models.ini) get the same per-model treatment in models.user.ini, under the
+app's section names, so they pick up the same overrides as the farm. They are
+left out of router.ini: the router only serves the farm.
+
+Engram (Qwen4) models ship their lookup table as tensor per_layer_token_embd,
+alone in the last shard. llama.cpp always loads it; by default it reads rows
+on demand from disk (lazy-mode auto, for any tensor > 4 GiB). Under
+engram_resident_gb we write lazy-mode = off to keep it in memory instead.
+
 Tunables: paths and size thresholds in Config, each overridable by the env var
 in its metadata or the matching CLI flag (CLI > env > default). The override
 values those thresholds select are in the helpers just below Config.
@@ -101,7 +111,7 @@ class Config:
     # PrismML ternary quants: only their llama.cpp fork loads these (and the official
     # llama-gguf aborts on them), so they run via run-llama-server.sh --bonsai.
     fork_only_quant: str = r"(?i)[._-]P(?:T?Q)[0-9]+_[0-9]+\.gguf$"
-    cache_version: int = 8  # probe-cache schema; bump to invalidate old caches
+    cache_version: int = 10  # probe-cache schema; bump to invalidate old caches
 
     # --- Size-tier thresholds, in GB (env: SIZE_SMALL_KV_GB / SIZE_CKPT_GB) ---
     # They stack: a model can match more than one tier. See SIZE_TIERS for wiring.
@@ -131,6 +141,20 @@ class Config:
         metadata={"env": "QWEN_CHAT_TEMPLATE", "conv": Path},
     )
     qwen_template_min: tuple[int, int] = (3, 5)  # lowest Qwen version that gets it
+    # First version it must NOT reach: Qwen4 renders tool results as their own
+    # <|im_start|>tool turn and reads an `effort` variable; the 3.x fix would
+    # send tool results in the old <tool_response> shape.
+    qwen_template_max: tuple[int, int] = (4, 0)
+
+    # --- Engram residency (env: ENGRAM_RESIDENT_GB) ----------------------------
+    # Engram models whose weights (table included) are under this get
+    # lazy-mode = off: the table stays in memory rather than being read from
+    # disk per token. Qwen4-35B-A3B UD-Q5_K_XL (41 GB, 15 GB Q5_1 table), M5 Max:
+    # pp2048 2225 vs 2166 t/s, tg128 85.7 vs 82.3 (lazy auto). Above it, memory
+    # is tight enough that the 11-41 GB table is better left on disk.
+    engram_resident_gb: int = field(
+        default=80, metadata={"env": "ENGRAM_RESIDENT_GB", "conv": int}
+    )
 
     # --- Llama.app (env: LLAMA_APP_USER_INI) -----------------------------------
     # The menu bar app runs its own router from a models.ini it regenerates, and
@@ -140,6 +164,16 @@ class Config:
         default=Path.home() / ".config" / "llama" / "models.user.ini",
         metadata={"env": "LLAMA_APP_USER_INI", "conv": Path},
     )
+    # The app's generated config, one section per Hugging Face cache model.
+    # Read only, for its section names and model paths.
+    app_models_ini: Path = field(
+        default=Path.home()
+        / "Library"
+        / "Application Support"
+        / "Llama"
+        / "models.ini",
+        metadata={"env": "LLAMA_APP_MODELS_INI", "conv": Path},
+    )
 
     @property
     def small_kv_bytes(self) -> int:
@@ -148,6 +182,10 @@ class Config:
     @property
     def ckpt_bytes(self) -> int:
         return self.ckpt_gb * GB
+
+    @property
+    def engram_resident_bytes(self) -> int:
+        return self.engram_resident_gb * GB
 
     @property
     def gen_dir(self) -> Path:
@@ -182,7 +220,7 @@ class Config:
         # relative one against the link's directory, not our cwd - a relative
         # --src would build a farm of dangling links. abspath, not resolve, so a
         # symlinked source tree keeps the path the user recognises.
-        for name in ("src", "dest", "qwen_template", "app_user_ini"):
+        for name in ("src", "dest", "qwen_template", "app_user_ini", "app_models_ini"):
             object.__setattr__(self, name, Path(os.path.abspath(getattr(self, name))))
 
     @classmethod
@@ -311,7 +349,7 @@ QWEN_TUNED_MIN = (3, 8)
 
 def template_overrides(name: str, cfg: Config) -> dict[str, str]:
     ver = qwen_version(name)
-    if ver is None or ver < cfg.qwen_template_min:
+    if ver is None or not cfg.qwen_template_min <= ver < cfg.qwen_template_max:
         return {}
     return {"chat-template-file": str(cfg.qwen_template)}
 
@@ -326,11 +364,15 @@ def mtp_draft_overrides(name: str) -> dict[str, str]:
     not farm-scanned and keeps its own section (single-layer head, best at 6).
 
     Gated >= 3.8, like the chat-template fix: an exact == would drop the tuning
-    silently the day a 3.9 lands. Re-measure when one does."""
+    silently the day a 3.9 lands. Re-measure when one does.
+
+    Qwen4 gets n-max 2: Unsloth measured depth 2 fastest on an M5 Max with the
+    built-in head (code 1.40x vs 1.33x at depth 1), depth 3 and 4 slower."""
     ver = qwen_version(name)
     if ver is None or ver < QWEN_TUNED_MIN:
         return {}
-    return {"spec-draft-n-max": "4", "spec-draft-backend-sampling": "1"}
+    n_max = "2" if ver >= (4, 0) else "4"
+    return {"spec-draft-n-max": n_max, "spec-draft-backend-sampling": "1"}
 
 
 def sampler_overrides(name: str) -> dict[str, str]:
@@ -359,6 +401,7 @@ class ProbeResult:
     dspark: bool = False  # dflash arch + dflash.dspark.* keys -> a DSpark draft
     dspark_conf: bool = False  # DSpark draft with a confidence head (conf_proj)
     dspark_foreign: bool = False  # DSpark keys, but a head llama.cpp cannot load
+    engram: bool = False  # carries per_layer_token_embd (Qwen4 engram table)
     ok: bool = True  # False = never probed; every flag above is "unknown", not "no"
 
 
@@ -401,7 +444,7 @@ class Prober:
                     ok=False,
                 )
             self.cache[key] = val
-        cnt, blk, dif, emb, dfl, dec, dsp = self._parse(val)
+        cnt, blk, dif, emb, dfl, dec, dsp, eng = self._parse(val)
         nextn = cnt > 0
         return ProbeResult(
             nextn=nextn,
@@ -413,6 +456,7 @@ class Prober:
             dspark=dsp in (1, 2),
             dspark_conf=dsp == 2,
             dspark_foreign=dsp == 3,
+            engram=eng > 0,
         )
 
     def _probe_raw(self, f: Path) -> str | None:
@@ -446,7 +490,16 @@ class Prober:
                 dsp = 2
             else:
                 dsp = 1
-        return f"{cnt}:{blk}:{dif}:{emb}:{dfl}:{dec}:{dsp}"
+        # A shard holding only per_layer_token_embd, as llama.cpp's loader
+        # recognises it: Gemma E-series carry the same tensor beside the rest
+        # of their weights, and are not engram models.
+        eng = (
+            1
+            if re.search(r"n_tensors: 1\n", out)
+            and re.search(r"name = per_layer_token_embd\.", out)
+            else 0
+        )
+        return f"{cnt}:{blk}:{dif}:{emb}:{dfl}:{dec}:{dsp}:{eng}"
 
     def _run_gguf(self, f: Path) -> str | None:
         """llama-gguf's dump for f, or None if it did not run cleanly.
@@ -474,7 +527,7 @@ class Prober:
         return r.stdout or ""
 
     @staticmethod
-    def _parse(val: str) -> tuple[int, int, int, int, int, int, int]:
+    def _parse(val: str) -> tuple[int, int, int, int, int, int, int, int]:
         # Pad older short cache entries with zeros; treat any garbage as 0
         # (a corrupt cache degrades to "unknown", it never crashes the run).
         def to_int(x: str) -> int:
@@ -483,8 +536,8 @@ class Prober:
             except ValueError:
                 return 0
 
-        p = [to_int(x) for x in (val.split(":") + ["0"] * 7)[:7]]
-        return (p[0], p[1], p[2], p[3], p[4], p[5], p[6])
+        p = [to_int(x) for x in (val.split(":") + ["0"] * 8)[:8]]
+        return (p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7])
 
     def save_cache(self) -> None:
         lines = [f"{k}\t{v}" for k, v in sorted(self.cache.items())]
@@ -502,6 +555,7 @@ class Model:
     tags: list[str] = field(default_factory=list)
     draft_model: Path | None = None
     overrides: dict[str, str] = field(default_factory=dict)
+    hf: bool = False  # a Llama.app Hugging Face cache model, not in the farm
 
 
 # --------------------------------------------------------------------------
@@ -540,6 +594,32 @@ def normalise(name: str) -> str:
         t for t in s.split("-") if t and t not in ("mtp", "dspark", "qat", "gguf")
     ]
     return "-".join(tokens)
+
+
+def is_quant_label(name: str) -> bool:
+    """True for a dir named only for its quant (unsloth's <repo>/UD-Q5_K_XL/)."""
+    return extract_quant(name) == name.upper()
+
+
+def sharded_name(d: Path, first_shard: Path) -> str:
+    """A sharded model takes its dir's name, unless the dir is only a quant
+    label: then the shard file's, minus -00001-of-0000N, which names the model."""
+    if not is_quant_label(d.name):
+        return d.name
+    return re.sub(r"-[0-9]+-of-[0-9]+$", "", first_shard.stem)
+
+
+def shard_set(first: Path) -> list[Path]:
+    """Every present shard of the split model first belongs to, else [first]."""
+    m = re.match(r"(.*)-[0-9]{5}-of-([0-9]{5})\.gguf$", first.name)
+    if not m:
+        return [first]
+    stem, count = m.group(1), m.group(2)
+    shards = (
+        first.with_name(f"{stem}-{i:05d}-of-{count}.gguf")
+        for i in range(1, int(count) + 1)
+    )
+    return [s for s in shards if s.is_file()]
 
 
 def force_symlink(src: Path, dst: Path) -> None:
@@ -589,22 +669,36 @@ def iter_ggufs(src: Path):
                     yield p
 
 
+# Tags Llama.app writes itself, kept on its Hugging Face models.
+APP_TAGS = frozenset({"chat", "embedding"})
+
+
+def section_body(m: Model) -> str:
+    """A model's preset keys. Order is deliberate and must be kept: llama-server
+    applies a section top-down, so spec-type comes first (it decides whether the
+    draft keys mean anything), then spec-draft-model, then tags, then the
+    size/template/sampler overrides."""
+    out = ""
+    spec = KIND_SPEC.get(m.kind)
+    if spec is not None:
+        out += f"{'spec-type'.ljust(16)} = {spec}\n"
+    if m.draft_model is not None:
+        out += f"{'spec-draft-model'.ljust(16)} = {m.draft_model}\n"
+    if m.tags:
+        out += f"tags = {','.join(m.tags)}\n"
+    out += "".join(f"{k.ljust(16)} = {v}\n" for k, v in m.overrides.items())
+    return out
+
+
 # --------------------------------------------------------------------------
 # Llama.app preset.
 # --------------------------------------------------------------------------
-def flatten_for_app(router_ini: str) -> str:
-    """Router preset -> Llama.app models.user.ini sections.
-
-    The app merges this file into its own models.ini, so a [*] section would
-    also reach the app's Hugging Face models; [*] spec-type = draft-mtp would
-    abort every one of those without MTP. Instead each section here gets the
-    [*] keys folded in, with its own keys replacing them in place, so [*] order
-    (spec-type before the spec-draft-* keys) is kept. Inline "; comments" are dropped: the app copies values
-    verbatim, and keys before the first section (version) are router-only.
-    """
+def parse_ini(text: str) -> dict[str, dict[str, str]]:
+    """[section] -> {key: value}, in file order. Inline "; comments" are
+    dropped from values; keys before the first section are ignored."""
     sections: dict[str, dict[str, str]] = {}
     cur: dict[str, str] | None = None
-    for raw in router_ini.splitlines():
+    for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith((";", "#")):
             continue
@@ -615,7 +709,20 @@ def flatten_for_app(router_ini: str) -> str:
             continue
         key, val = line.split("=", 1)
         cur[key.strip()] = re.sub(r"\s+;.*$", "", val).strip()
+    return sections
 
+
+def flatten_for_app(router_ini: str) -> str:
+    """Router preset -> Llama.app models.user.ini sections.
+
+    The app merges this file into its own models.ini, so a [*] section would
+    also reach the app's Hugging Face models; [*] spec-type = draft-mtp would
+    abort every one of those without MTP. Instead each section here gets the
+    [*] keys folded in, with its own keys replacing them in place, so [*] order
+    (spec-type before the spec-draft-* keys) is kept. Inline "; comments" are dropped: the app copies values
+    verbatim, and keys before the first section (version) are router-only.
+    """
+    sections = parse_ini(router_ini)
     star = sections.pop("*", {})
     out = [
         f"; AUTO-GENERATED by {PROG} from .generated/router.ini - do not edit;\n"
@@ -645,6 +752,7 @@ class Sync:
         self.nommproj_twins = 0
         self.templated = 0
         self.size_tiered = 0
+        self.engram = 0
         self.warned_template = False
 
     # -- classification helpers ------------------------------------------------
@@ -711,35 +819,50 @@ class Sync:
 
     # -- model finalisation ----------------------------------------------------
     def _finalise(
-        self, name: str, match: str, files: list[Path], twin: bool = False
+        self,
+        name: str,
+        match: str,
+        files: list[Path],
+        twin: bool = False,
+        hf: bool = False,
+        draft: Path | None = None,
     ) -> Model:
         """Probe the model's file(s), record size-tier keys off the summed weight
         bytes (mmproj is never passed in), then classify it for MTP.
 
-        twin marks a -no-mmproj twin - a second view of a model already counted,
-        so it is left out of the summary counters.
+        twin marks a -no-mmproj twin - a second view of a model already counted -
+        and hf a Llama.app model; both are left out of the summary counters.
+        draft is an MTP head the caller already paired (the app's own pairing).
         """
         tags: list[str] = []
         quant = extract_quant(match)  # quant first, so a badge reads "Q6_K MTP vision"
         if quant:
             tags.append(quant)
 
-        embedded = is_embed = is_decision = False
+        embedded = is_embed = is_decision = engram = False
         weight_bytes = 0
         for f in files:
             pr = self.prober.probe(f)
             embedded |= pr.nextn and not pr.head
             is_embed |= pr.embed
             is_decision |= pr.decision
+            engram |= pr.engram
             weight_bytes += f.stat().st_size
 
         overrides = size_overrides(name, weight_bytes, self.cfg)
+        if hf:
+            # The ckpt tier's ctx-size only lowers the farm's [*] default; the
+            # app sizes its own context to fit memory.
+            overrides.pop("ctx-size", None)
         sized = bool(overrides)
         overrides.update(self._template_overrides(name))
         overrides.update(sampler_overrides(name))
-        if not twin:
+        if engram and weight_bytes < self.cfg.engram_resident_bytes:
+            overrides["lazy-mode"] = "off"
+        if not (twin or hf):
             self.size_tiered += sized
             self.templated += "chat-template-file" in overrides
+            self.engram += engram
 
         if is_decision:
             kind, tags = ModelKind.DECISION, tags + ["decision"]
@@ -751,7 +874,7 @@ class Sync:
             overrides.update(mtp_draft_overrides(name))
         else:
             key = normalise(match)
-            head = self.head_index.get(key)
+            head = draft or self.head_index.get(key)
             dspark = self.dspark_index.get(key)
             if head is not None:
                 kind, tags = ModelKind.PAIRED, tags + ["MTP"]
@@ -768,8 +891,15 @@ class Sync:
             else:
                 kind, tags = ModelKind.NGRAM, tags + ["ngram"]
 
+        if engram:
+            tags = tags + ["engram"]
         model = Model(
-            name=name, kind=kind, tags=tags, draft_model=head, overrides=overrides
+            name=name,
+            kind=kind,
+            tags=tags,
+            draft_model=head,
+            overrides=overrides,
+            hf=hf,
         )
         self.models.append(model)
         return model
@@ -938,6 +1068,10 @@ class Sync:
 
         parent = d.parent.name
 
+        # unsloth's <repo>/<QUANT>/ layout keeps the projector at the repo root.
+        if not mmprojs and is_quant_label(d.name) and d.parent != self.cfg.src:
+            mmprojs = sorted(p for p in d.parent.glob("*mmproj*.gguf") if p.is_file())
+
         # A repo can ship two projectors (mmproj-F16 beside mmproj-F32); first
         # sorted, so walk order cannot silently change which one a model gets.
         mmproj = mmprojs[0] if mmprojs else None
@@ -956,12 +1090,20 @@ class Sync:
                 file=sys.stderr,
             )
         elif first_shard is not None:
-            # Sharded model == one model. Link the dir; probe every shard.
+            # Sharded model == one model: a dir of links to its shards (and
+            # projector), probing every shard. Links, not the source dir, so a
+            # projector from the repo root comes along and single-file quants
+            # beside the shards stay out.
             if self._is_diffusion(first_shard):
                 self.diffusion.append((d.name, first_shard))
             else:
-                name = self._unique_name(d.name, "", parent)
-                force_symlink(d, self.cfg.dest / name)
+                name = self._unique_name(sharded_name(d, first_shard), "", parent)
+                mdir = self.cfg.dest / name
+                mdir.mkdir(parents=True, exist_ok=True)
+                for s in shards:
+                    force_symlink(s, mdir / s.name)
+                if mmproj is not None:
+                    force_symlink(mmproj, mdir / mmproj.name)
                 self.linked += 1
                 model = self._finalise(name, first_shard.name, shards)
                 if mmproj is not None:
@@ -993,6 +1135,40 @@ class Sync:
                 model.tags.append("vision")
                 self._link_twin(name, [q])
 
+    def _scan_app_models(self) -> None:
+        """Pass 3: Llama.app's Hugging Face cache models, read from the app's
+        generated models.ini. Each gets the farm's per-model keys under the
+        app's own section name; its model/mmproj keys are left to the app.
+        The app's tags (chat / embedding) are kept in front of ours."""
+        ini = self.cfg.app_models_ini
+        if not (ini.is_file() and self.cfg.app_user_ini.parent.is_dir()):
+            return
+        for name, keys in parse_ini(ini.read_text()).items():
+            first = Path(keys.get("model", ""))
+            if not first.name.endswith(".gguf") or not first.is_file():
+                continue
+            if (
+                self._is_fork_only(first)
+                or self._is_head(first)
+                or self._is_dflash(first)
+                or self._is_diffusion(first)
+            ):
+                continue
+            app_draft = keys.get("spec-draft-model")
+            model = self._finalise(
+                name,
+                first.name,
+                shard_set(first),
+                hf=True,
+                draft=Path(app_draft) if app_draft else None,
+            )
+            if keys.get("mmproj"):
+                model.tags.append("vision")
+            # Only the app's own tags: models.ini also carries back the tags
+            # this script wrote last run, which would otherwise never drop out.
+            app_tags = [t for t in keys.get("tags", "").split(",") if t in APP_TAGS]
+            model.tags = app_tags + [t for t in model.tags if t not in app_tags]
+
     # -- output ----------------------------------------------------------------
     def _write_diffusion_tsv(self) -> None:
         self.cfg.diffusion_tsv.write_text(
@@ -1001,28 +1177,13 @@ class Sync:
 
     def _write_router_ini(self) -> None:
         c = self.cfg
-        mtp = [m for m in self.models if m.kind is ModelKind.EMBEDDED_MTP]
-        paired = [m for m in self.models if m.kind is ModelKind.PAIRED]
-        dspark = [m for m in self.models if m.kind is ModelKind.DSPARK]
-        ngram = [m for m in self.models if m.kind is ModelKind.NGRAM]
-        nospec = [m for m in self.models if m.kind is ModelKind.NO_SPEC]
-        decision = [m for m in self.models if m.kind is ModelKind.DECISION]
-
-        def emit(m: Model) -> str:
-            """Key order is deliberate and must be kept: llama-server applies a
-            section top-down, so spec-type comes first (it decides whether the
-            draft keys mean anything), then spec-draft-model, then tags, then
-            the size/template/sampler overrides."""
-            out = ""
-            spec = KIND_SPEC.get(m.kind)
-            if spec is not None:
-                out += f"{'spec-type'.ljust(16)} = {spec}\n"
-            if m.draft_model is not None:
-                out += f"{'spec-draft-model'.ljust(16)} = {m.draft_model}\n"
-            if m.tags:
-                out += f"tags = {','.join(m.tags)}\n"
-            out += "".join(f"{k.ljust(16)} = {v}\n" for k, v in m.overrides.items())
-            return out
+        farm = [m for m in self.models if not m.hf]
+        mtp = [m for m in farm if m.kind is ModelKind.EMBEDDED_MTP]
+        paired = [m for m in farm if m.kind is ModelKind.PAIRED]
+        dspark = [m for m in farm if m.kind is ModelKind.DSPARK]
+        ngram = [m for m in farm if m.kind is ModelKind.NGRAM]
+        nospec = [m for m in farm if m.kind is ModelKind.NO_SPEC]
+        decision = [m for m in farm if m.kind is ModelKind.DECISION]
 
         parts: list[str] = [c.base_ini.read_text(), "\n"]
         parts.append(
@@ -1045,17 +1206,17 @@ class Sync:
                 "\n\n; --- embedded MTP (self-draft; inherits global spec-type) ---"
             )
             for m in mtp:
-                parts.append(f"\n\n[{m.name}]\n{emit(m)}".rstrip("\n"))
+                parts.append(f"\n\n[{m.name}]\n{section_body(m)}".rstrip("\n"))
 
         if paired:
             parts.append("\n\n; --- base models paired with a separate MTP head ---")
             for m in paired:
-                parts.append(f"\n\n[{m.name}]\n{emit(m)}".rstrip("\n"))
+                parts.append(f"\n\n[{m.name}]\n{section_body(m)}".rstrip("\n"))
 
         if dspark:
             parts.append("\n\n; --- no MTP: paired with a DSpark draft ---")
             for m in dspark:
-                parts.append(f"\n\n[{m.name}]\n{emit(m)}".rstrip("\n"))
+                parts.append(f"\n\n[{m.name}]\n{section_body(m)}".rstrip("\n"))
 
         if ngram:
             parts.append(
@@ -1065,19 +1226,19 @@ class Sync:
                 "; recent-context n-grams."
             )
             for m in ngram:
-                parts.append(f"\n\n[{m.name}]\n{emit(m)}".rstrip("\n"))
+                parts.append(f"\n\n[{m.name}]\n{section_body(m)}".rstrip("\n"))
 
         if nospec:
             parts.append("\n\n; --- no speculation (embedding models) ---")
             for m in nospec:
-                parts.append(f"\n\n[{m.name}]\n{emit(m)}".rstrip("\n"))
+                parts.append(f"\n\n[{m.name}]\n{section_body(m)}".rstrip("\n"))
 
         if decision:
             parts.append(
                 "\n\n; --- decision models (POST /v1/systemone, no generation) ---"
             )
             for m in decision:
-                parts.append(f"\n\n[{m.name}]\n{emit(m)}".rstrip("\n"))
+                parts.append(f"\n\n[{m.name}]\n{section_body(m)}".rstrip("\n"))
 
         c.router_ini.write_text("".join(parts) + "\n")
 
@@ -1085,21 +1246,31 @@ class Sync:
         dest = self.cfg.app_user_ini
         if not dest.parent.is_dir():
             return
-        dest.write_text(flatten_for_app(self.cfg.router_ini.read_text()))
+        # Hugging Face sections carry only their per-model keys, merged by the
+        # app into its own section: [*] is not folded in, so the app's
+        # memory-sized ctx-size (and its context picker) survive.
+        hf = "".join(f"\n[{m.name}]\n{section_body(m)}" for m in self.models if m.hf)
+        if hf:
+            hf = (
+                "\n; --- Llama.app Hugging Face models: per-model keys only, merged\n"
+                "; into the app's own sections ---\n" + hf
+            )
+        dest.write_text(flatten_for_app(self.cfg.router_ini.read_text()) + hf)
         print(f"Llama.app preset: {dest}")
 
     def _summary(self) -> None:
-        mtp = sum(1 for m in self.models if m.kind is ModelKind.EMBEDDED_MTP)
-        paired = sum(1 for m in self.models if m.kind is ModelKind.PAIRED)
-        dspark = sum(1 for m in self.models if m.kind is ModelKind.DSPARK)
-        ngram = sum(1 for m in self.models if m.kind is ModelKind.NGRAM)
-        nospec = sum(1 for m in self.models if m.kind is ModelKind.NO_SPEC)
-        decision = sum(1 for m in self.models if m.kind is ModelKind.DECISION)
+        farm = [m for m in self.models if not m.hf]
+        mtp = sum(1 for m in farm if m.kind is ModelKind.EMBEDDED_MTP)
+        paired = sum(1 for m in farm if m.kind is ModelKind.PAIRED)
+        dspark = sum(1 for m in farm if m.kind is ModelKind.DSPARK)
+        ngram = sum(1 for m in farm if m.kind is ModelKind.NGRAM)
+        nospec = sum(1 for m in farm if m.kind is ModelKind.NO_SPEC)
+        decision = sum(1 for m in farm if m.kind is ModelKind.DECISION)
         size_tiered = self.size_tiered
         print(
             f"linked {self.linked} model(s): {mtp} embedded-MTP, {paired} base+head paired, "
             f"{dspark} DSpark paired, {ngram} ngram fallback, {nospec} no-spec (embeddings), {decision} decision, "
-            f"{size_tiered} size-tiered, "
+            f"{size_tiered} size-tiered, {self.engram} engram, "
             f"{self.templated} Qwen chat-template fix, "
             f"{self.nommproj_twins} no-mmproj twin(s); skipped {self.skipped_heads} MTP head(s), "
             f"{self.skipped_dflash} DFlash draft(s), "
@@ -1107,6 +1278,9 @@ class Sync:
             f"{len(self.diffusion)} diffusion model(s) (run via llama-diffusion-cli)."
         )
         print(f"router preset: {self.cfg.router_ini}")
+        n_hf = len(self.models) - len(farm)
+        if n_hf:
+            print(f"{n_hf} Llama.app Hugging Face model(s) configured.")
 
     def run(self) -> None:
         self._update_template_repo()
@@ -1114,6 +1288,7 @@ class Sync:
         self._clean_dest()
         self._index_heads()
         self._build_farm()
+        self._scan_app_models()
         self.prober.save_cache()
         self._write_diffusion_tsv()
         self._write_router_ini()
