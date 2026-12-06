@@ -20,6 +20,8 @@ Diffusion models (dream, llada, diffusion-gemma) can't load in llama-server. The
 
 Decision models (GLiDE, vllm-d3) are served on `/v1/systemone` rather than chat completions. See [DECISION_MODELS.md](DECISION_MODELS.md) for how to query them.
 
+`./copy-hf-models.sh` picks GGUF models from the Hugging Face cache (Llama.app downloads) with fzf and rsyncs each to `root@nas:/mnt/llm/models/<model>/` (override with `HF_COPY_HOST` and `HF_COPY_DIR`; an empty `HF_COPY_HOST` copies locally), with its mmproj / MTP / engram files and plain file names. Extra args go to rsync, e.g. `-n` for a dry run.
+
 ## Per-host config
 
 The base preset is picked by `hostname -s`: `<hostname>.ini`, falling back to `samm-mbp.ini`. An optional `<hostname>.env` is sourced for sync thresholds. `LLAMA_BASE_INI` overrides both.
