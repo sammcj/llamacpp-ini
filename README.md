@@ -2,7 +2,7 @@
 
 llama-server router presets and a sync script for a nested LM Studio style model tree.
 
-`llama-server --models-dir` doesn't recurse, so LM Studio's `<publisher>/<repo>/<file>.gguf` layout is invisible to it. `sync-models.py` symlinks the tree flat, probes each GGUF with `llama-gguf`, and writes `.generated/router.ini` with per-model speculative decoding on top of the host's base preset.
+`llama-server --models-dir` doesn't recurse, so LM Studio's `<publisher>/<repo>/<file>.gguf` layout is invisible to it. `sync-models.py` symlinks the tree flat, probes each GGUF with `llama-gguf`, and writes `.generated/router.ini` with per-model speculative decoding on top of the host's base preset. Models whose chat template takes a reasoning effort level get `reasoning-effort` (`medium` if the template accepts it, else `high`) and no thinking budget (`EFFORT_REASONING_BUDGET`, default `-1`). The script runs under `uv` (`jinja2` renders the templates).
 
 Needs `llama-server` and `llama-gguf` on PATH, plus Python 3.
 

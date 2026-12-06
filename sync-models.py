@@ -1,4 +1,8 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["jinja2>=3.1.6"]
+# ///
 """Prepare ~/.lmstudio/models for `llama-server --models-dir` + wire up MTP.
 
 Three things llama-server's own scanner cannot do:
@@ -43,6 +47,11 @@ alone in the last shard. llama.cpp always loads it; by default it reads rows
 on demand from disk (lazy-mode auto, for any tensor > 4 GiB). Under
 engram_resident_gb we write lazy-mode = off to keep it in memory instead.
 
+Templates that read reasoning_effort (Qwen 3.8, Qwen4, gpt-oss, ...) get a
+default effort level instead of the base preset's thinking token budget:
+"medium" where the template accepts it, else "high" (see template_effort.py).
+Their reasoning-budget becomes effort_reasoning_budget, unlimited by default.
+
 Tunables: paths and size thresholds in Config, each overridable by the env var
 in its metadata or the matching CLI flag (CLI > env > default). The override
 values those thresholds select are in the helpers just below Config.
@@ -61,6 +70,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, fields
 from enum import Enum, auto
 from pathlib import Path
+
+from template_effort import model_effort
 
 GB = 1024**3
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -154,6 +165,15 @@ class Config:
     # is tight enough that the 11-41 GB table is better left on disk.
     engram_resident_gb: int = field(
         default=80, metadata={"env": "ENGRAM_RESIDENT_GB", "conv": int}
+    )
+
+    # --- Reasoning effort (env: EFFORT_REASONING_BUDGET) -----------------------
+    # reasoning-budget for models whose template takes an effort level: the
+    # level bounds thinking instead. -1 is unlimited. Kept reasoning is echoed
+    # back every turn, so a long trace stays in all later requests; a large cap
+    # (e.g. 32768) is the fallback if agent sessions fill context too fast.
+    effort_reasoning_budget: int = field(
+        default=-1, metadata={"env": "EFFORT_REASONING_BUDGET", "conv": int}
     )
 
     # --- Llama.app (env: LLAMA_APP_USER_INI) -----------------------------------
@@ -764,6 +784,7 @@ class Sync:
         self.templated = 0
         self.size_tiered = 0
         self.engram = 0
+        self.effort = 0
         self.warned_template = False
 
     # -- classification helpers ------------------------------------------------
@@ -867,6 +888,11 @@ class Sync:
             overrides.pop("ctx-size", None)
         sized = bool(overrides)
         overrides.update(self._template_overrides(name))
+        template_file = overrides.get("chat-template-file")
+        effort = model_effort(files, Path(template_file) if template_file else None)
+        if effort:
+            overrides["reasoning-effort"] = effort
+            overrides["reasoning-budget"] = str(self.cfg.effort_reasoning_budget)
         overrides.update(sampler_overrides(name))
         if engram and weight_bytes < self.cfg.engram_resident_bytes:
             overrides["lazy-mode"] = "off"
@@ -874,6 +900,7 @@ class Sync:
             self.size_tiered += sized
             self.templated += "chat-template-file" in overrides
             self.engram += engram
+            self.effort += effort is not None
 
         if is_decision:
             kind, tags = ModelKind.DECISION, tags + ["decision"]
@@ -1206,6 +1233,7 @@ class Sync:
             f";   KV cache upgrade below {c.small_kv_gb} GB: {c.small_kv_qwen} (Qwen) / {c.small_kv_other} (others)\n"
             f";   above {c.ckpt_gb} GB: ctx-checkpoints = {c.ckpt_checkpoints}, ctx-size = {c.ckpt_ctx_size}\n"
             f";   Qwen {c.qwen_template_min[0]}.{c.qwen_template_min[1]}+ chat-template-file = {c.qwen_template}\n"
+            f";   reasoning-effort templates: reasoning-budget = {c.effort_reasoning_budget}\n"
             "; Not listed here: diffusion-arch models (router cannot load them - see\n"
             "; .generated/diffusion-models.tsv, run under llama-diffusion-cli) and non-DSpark\n"
             "; DFlash drafts (wire manually in the base ini via spec-type = draft-dflash).\n"
@@ -1262,13 +1290,19 @@ class Sync:
         # memory-sized ctx-size (and its context picker) survive.
         router = self.cfg.router_ini.read_text()
         star = parse_ini(router).get("*", {})
-        shared = "".join(
-            f"{k.ljust(16)} = {star[k]}\n" for k in HF_STAR_KEYS if k in star
-        )
-        # Shared keys first: a model's own key (e.g. the ckpt tier's
-        # ctx-checkpoints) comes later and wins in the app's per-key merge.
+
+        def shared(m: Model) -> str:
+            # A model's own key (e.g. the ckpt tier's ctx-checkpoints, or the
+            # effort rule's reasoning-budget) replaces the [*] one, so each key
+            # appears once per section.
+            return "".join(
+                f"{k.ljust(16)} = {star[k]}\n"
+                for k in HF_STAR_KEYS
+                if k in star and k not in m.overrides
+            )
+
         hf = "".join(
-            f"\n[{m.name}]\n{shared}{section_body(m)}" for m in self.models if m.hf
+            f"\n[{m.name}]\n{shared(m)}{section_body(m)}" for m in self.models if m.hf
         )
         if hf:
             hf = (
@@ -1291,7 +1325,7 @@ class Sync:
             f"linked {self.linked} model(s): {mtp} embedded-MTP, {paired} base+head paired, "
             f"{dspark} DSpark paired, {ngram} ngram fallback, {nospec} no-spec (embeddings), {decision} decision, "
             f"{size_tiered} size-tiered, {self.engram} engram, "
-            f"{self.templated} Qwen chat-template fix, "
+            f"{self.templated} Qwen chat-template fix, {self.effort} reasoning-effort, "
             f"{self.nommproj_twins} no-mmproj twin(s); skipped {self.skipped_heads} MTP head(s), "
             f"{self.skipped_dflash} DFlash draft(s), "
             f"{self.skipped_fork} PrismML-fork model(s) (run via --bonsai), "

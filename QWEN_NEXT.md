@@ -477,7 +477,7 @@ The gap is the answer length, so it grows with how much the model writes - at 16
 
 Unresolved: whether the server's `--reasoning-preserve` matters once the client does echo. Three turns gave 469 ms with it against 802 ms without, `f_keep` 1.000 in both, with per-turn counts too variable (387/861/23) to call. Needs more turns before anything is changed in the ini.
 
-Also unpriced: echoing the thinking block keeps `f_keep` at 1.000, but it appends up to `reasoning-budget` (8192, wired in `samm-mbp.ini`) tokens of reasoning per turn to the history, and every later prefill and decode carries them. That cost has never been measured against the alternative of re-prefilling the answer. Both sides of the trade need a number before the current setting can be called optimal rather than merely better on the one metric that was checked.
+Also unpriced: echoing the thinking block keeps `f_keep` at 1.000, but it appends every turn's reasoning to the history (uncapped since 2026-12-06: templates with effort levels get `reasoning-budget = -1`, see `EFFORT_REASONING_BUDGET` in `sync-models.py`), and every later prefill and decode carries them. That cost has never been measured against the alternative of re-prefilling the answer. Both sides of the trade need a number before the current setting can be called optimal rather than merely better on the one metric that was checked.
 
 **Action:** check what the router actually sends. If it forwards only `content`, fixing that is worth more than anything else measured in this document.
 
