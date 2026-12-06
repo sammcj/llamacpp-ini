@@ -349,8 +349,33 @@ echo "Building all targets (preset: local)..."
   || die "cmake configure failed"
 cmake --build "${WORKTREE}/build" -j \
   || die "build failed"
-cmake --install "${WORKTREE}/build" >/dev/null \
-  || die "install to ~/.local failed"
+
+# Llama.app serves from ~/.local/bin/llama. Quit it before the install replaces
+# that binary and its dylibs under the running server, then reopen it so it picks
+# up the new build. Addressed by bundle id, so no process-name matching.
+LLAMA_APP_ID="app.llama.Llama"
+llama_app_running() {
+  [[ "$(osascript -e "application id \"${LLAMA_APP_ID}\" is running" 2>/dev/null)" == "true" ]]
+}
+reopen_app=false
+if llama_app_running; then
+  echo "Quitting Llama.app for the install..."
+  osascript -e "tell application id \"${LLAMA_APP_ID}\" to quit" >/dev/null \
+    || die "could not quit Llama.app; install skipped"
+  for _ in {1..30}; do
+    llama_app_running || break
+    sleep 0.5
+  done
+  llama_app_running && die "Llama.app did not quit within 15 s; install skipped"
+  reopen_app=true
+fi
+install_ok=true
+cmake --install "${WORKTREE}/build" >/dev/null || install_ok=false
+if [[ "${reopen_app}" == true ]]; then
+  echo "Reopening Llama.app..."
+  open -b "${LLAMA_APP_ID}" || echo "warning: could not reopen Llama.app" >&2
+fi
+[[ "${install_ok}" == true ]] || die "install to ~/.local failed"
 
 echo "${marker_key} ${extra_states[*]}" > "${MARKER}"
 "${WORKTREE}/build/bin/llama-server" --version
