@@ -88,5 +88,7 @@ while IFS=$'\t' read -r stem _ repo list; do
   echo "==> ${repo}: ${stem} -> ${DEST}/${stem}/"
   # -L sends the blob each name links to. No -a: as root on the far side it would
   # keep this Mac's uid/gid, so only times are kept (reruns skip unchanged files).
-  rsync -rtLh --partial --progress "$@" "${stage}/" "${DEST}/${stem}/"
+  # --append-verify resumes an interrupted file in place instead of rebuilding it
+  # through a delta pass, and resends it whole if the final checksum disagrees.
+  rsync -rtLh --append-verify --info=progress2 "$@" "${stage}/" "${DEST}/${stem}/"
 done <<<"${selected}"
