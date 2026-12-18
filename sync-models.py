@@ -71,7 +71,7 @@ from dataclasses import dataclass, field, fields
 from enum import Enum, auto
 from pathlib import Path
 
-from template_effort import model_effort
+from template_effort import gguf_chat_template, model_effort
 
 GB = 1024**3
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -157,6 +157,21 @@ class Config:
     # send tool results in the old <tool_response> shape.
     qwen_template_max: tuple[int, int] = (4, 0)
 
+    # --- Chat template for NemoChonk (env: NEMOCHONK_CHAT_TEMPLATE) -----------
+    # AtomicChat's NemoChonk GGUFs embed a stripped template with no [THINK] or
+    # tool-call markup: llama-server drops the [THINK] token, reasoning lands in
+    # content and tools are ignored. Those get llama.cpp's own template, from
+    # the worktree that builds the served binary (see update-mtp-build.sh).
+    nemochonk_template: Path = field(
+        default=Path.home()
+        / "git"
+        / "llama.cpp-pr27836"
+        / "models"
+        / "templates"
+        / "mistralai-NemoChonk.jinja",
+        metadata={"env": "NEMOCHONK_CHAT_TEMPLATE", "conv": Path},
+    )
+
     # --- Engram residency (env: ENGRAM_RESIDENT_GB) ----------------------------
     # Engram models whose weights (table included) are under this get
     # lazy-mode = off: the table stays in memory rather than being read from
@@ -240,7 +255,14 @@ class Config:
         # relative one against the link's directory, not our cwd - a relative
         # --src would build a farm of dangling links. abspath, not resolve, so a
         # symlinked source tree keeps the path the user recognises.
-        for name in ("src", "dest", "qwen_template", "app_user_ini", "app_models_ini"):
+        for name in (
+            "src",
+            "dest",
+            "qwen_template",
+            "nemochonk_template",
+            "app_user_ini",
+            "app_models_ini",
+        ):
             object.__setattr__(self, name, Path(os.path.abspath(getattr(self, name))))
 
     @classmethod
@@ -374,6 +396,29 @@ def template_overrides(name: str, cfg: Config) -> dict[str, str]:
     return {"chat-template-file": str(cfg.qwen_template)}
 
 
+def nemochonk_template_overrides(
+    name: str, files: list[Path], cfg: Config
+) -> dict[str, str]:
+    """llama.cpp's NemoChonk template for a NemoChonk model whose embedded
+    template has no [THINK] markup; one that has it keeps its own. Nothing if
+    the file is missing: a chat-template-file that does not exist aborts the load."""
+    if "nemochonk" not in name.lower():
+        return {}
+    embedded = next(
+        (t for f in sorted(files) if (t := gguf_chat_template(f)) is not None), None
+    )
+    if embedded is not None and "[THINK]" in embedded:
+        return {}
+    if not cfg.nemochonk_template.is_file():
+        print(
+            f"warning: '{name}' embeds no reasoning markup and "
+            f"'{cfg.nemochonk_template}' is missing; its reasoning stays in content.",
+            file=sys.stderr,
+        )
+        return {}
+    return {"chat-template-file": str(cfg.nemochonk_template)}
+
+
 def mtp_draft_overrides(name: str) -> dict[str, str]:
     """Draft tuning for embedded-MTP Qwen 3.8 models (caller checks the kind).
     Measured on Qwen3.8-27B UD-Q6_K_L (M5 Max, ~450-token prompt): n-max 4 with
@@ -400,7 +445,13 @@ def sampler_overrides(name: str) -> dict[str, str]:
     presence/repeat penalties off. Only the values that differ from llama-server
     defaults (temp 0.8, top-k 40, min-p 0.05) or the base [*] (temp 0.6) are
     written; top-p 0.95 and zero penalties are already the server defaults.
-    Gated >= 3.8 for the reason in mtp_draft_overrides."""
+    Gated >= 3.8 for the reason in mtp_draft_overrides.
+
+    NemoChonk (Mistral 5 Nano / Flash): the model card gives temperature 1.0,
+    top_p 1.0 and min_p 0.005. It names no top-k, and vLLM's default has none, so
+    top-k 0 turns off llama-server's default of 40."""
+    if "nemochonk" in name.lower():
+        return {"temp": "1.0", "top-p": "1.0", "min-p": "0.005", "top-k": "0"}
     ver = qwen_version(name)
     if ver is None or ver < QWEN_TUNED_MIN:
         return {}
@@ -608,7 +659,11 @@ def normalise(name: str) -> str:
     s = (name[:-5] if name.endswith(".gguf") else name).lower()
     s = re.sub(r"-[0-9]+-of-[0-9]+", "", s)
     s = re.sub(r"[._-]i?q[0-9]+(_[0-9a-z]+)*", "", s)
-    s = re.sub(r"[._-](ud|k_xl|k_m|k_s|k_l|f16|bf16|fp16|f32|mxfp4|i1|imatrix)", "", s)
+    s = re.sub(
+        r"[._-](ud|k_xl|k_m|k_s|k_l|f16|bf16|fp16|f32|mxfp4_moe|mxfp4|i1|imatrix)",
+        "",
+        s,
+    )
     s = s.replace("_", "-")
     tokens = [
         t for t in s.split("-") if t and t not in ("mtp", "dspark", "qat", "gguf")
@@ -888,6 +943,7 @@ class Sync:
             overrides.pop("ctx-size", None)
         sized = bool(overrides)
         overrides.update(self._template_overrides(name))
+        overrides.update(nemochonk_template_overrides(name, files, self.cfg))
         template_file = overrides.get("chat-template-file")
         effort = model_effort(files, Path(template_file) if template_file else None)
         if effort:
