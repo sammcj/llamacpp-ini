@@ -7,7 +7,8 @@ set -euo pipefail
 #
 # qwen4exp MTP itself landed on master via #29761 (merged 2026-10-01), which
 # superseded PR #27836, the original base of this worktree. The worktree path
-# still carries the old PR number because samm-mbp.env points LLAMA_SERVER_BIN at it.
+# still carries the old PR number because samm-mbp.env and samm-mba.env point
+# LLAMA_SERVER_BIN at it.
 #
 # Usage: ./update-mtp-build.sh    (nothing changed: prompts to rebuild anyway on a
 #                                  terminal, skips silently when non-interactive)
@@ -125,7 +126,15 @@ pr_state() {
 }
 
 [[ -d "${REPO}/.git" ]] || die "llama.cpp repo not found at ${REPO}"
-[[ -d "${WORKTREE}" ]] || die "worktree not found at ${WORKTREE} (see QWEN_NEXT.md)"
+# First run on a host: create the worktree. Its starting commit does not matter,
+# since checkout -B below resets the branch to origin/master every run. Prune first
+# so a worktree whose directory was deleted does not block re-adding the path.
+if [[ ! -d "${WORKTREE}" ]]; then
+  echo "Creating worktree at ${WORKTREE}..."
+  git -C "${REPO}" worktree prune
+  git -C "${REPO}" worktree add -q --detach "${WORKTREE}" origin/master \
+    || die "could not create worktree at ${WORKTREE}"
+fi
 
 echo "Fetching origin/master and ${#EXTRA_PRS[@]} extra PR(s)..."
 fetch_args=(origin master)
@@ -313,13 +322,13 @@ for patch in "${patches[@]}"; do
     || die "local patch $(basename "${patch}") is not in the tree after applying; regenerate it (see patches/README.md)"
 done
 
-# Use the same cmake preset as the main repo's build.sh (untracked file, so the
-# worktree does not inherit it). The preset installs to ~/.local, where this build
-# is the only one: Llama.app runs ~/.local/bin/llama (`llama serve`) and only
-# accepts a real file at or above its pinned build number. Full build, because
-# `cmake --install` installs every target and fails on any that were not built.
-[[ -e "${WORKTREE}/CMakeUserPresets.json" ]] \
-  || ln -s "${REPO}/CMakeUserPresets.json" "${WORKTREE}/CMakeUserPresets.json"
+# The `local` cmake preset is tracked in this repo so every host builds the same
+# way; -f repoints a link left from when it lived untracked in the main repo. The
+# preset installs to ~/.local, where this build is the only one: Llama.app runs
+# ~/.local/bin/llama (`llama serve`) and only accepts a real file at or above its
+# pinned build number. Full build, because `cmake --install` installs every
+# target and fails on any that were not built.
+ln -sfn "${SCRIPT_DIR}/CMakeUserPresets.json" "${WORKTREE}/CMakeUserPresets.json"
 
 # Re-resolve OpenSSL on every configure. LLAMA_OPENSSL defaults ON, and CMake
 # caches the absolute library path it finds; Homebrew deletes the old Cellar
@@ -391,4 +400,4 @@ done
 if [[ ${#closed_prs[@]} -gt 0 ]]; then
   echo "warning: CLOSED upstream but still carried: ${closed_prs[*]/#/#}" >&2
 fi
-echo "Done. The router picks this up via LLAMA_SERVER_BIN in samm-mbp.env; Llama.app via ~/.local/bin/llama."
+echo "Done. The router picks this up via LLAMA_SERVER_BIN in <host>.env; Llama.app via ~/.local/bin/llama."
