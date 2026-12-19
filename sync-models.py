@@ -28,7 +28,9 @@ Three things llama-server's own scanner cannot do:
      - DFlash drafts   - arch = dflash. A DSpark draft (dflash.dspark.* keys)
                          is paired to its target by name, like an MTP head;
                          other DFlash variants are wired by hand in the base
-                         ini via spec-type = draft-dflash (example in samm-mbp.ini)
+                         ini via spec-type = draft-dflash (example in samm-mbp.ini).
+                         Llama.app pairs drafts for its own models; those keep
+                         draft-dflash
      - diffusion archs - cannot load in llama-server at all; listed in
                          .generated/diffusion-models.tsv for llama-diffusion-cli
 
@@ -172,6 +174,15 @@ class Config:
         metadata={"env": "NEMOCHONK_CHAT_TEMPLATE", "conv": Path},
     )
 
+    # --- ffmpeg for video input (env: VIDEO_FFMPEG_DIR) ------------------------
+    # llama.cpp runs ffmpeg / ffprobe from PATH for video input. Llama.app,
+    # started from Finder, gets launchd's PATH, which has no Homebrew. Models
+    # in model_overrides get this dir when it holds both binaries.
+    video_ffmpeg_dir: Path = field(
+        default=Path("/opt/homebrew/bin"),
+        metadata={"env": "VIDEO_FFMPEG_DIR", "conv": Path},
+    )
+
     # --- Engram residency (env: ENGRAM_RESIDENT_GB) ----------------------------
     # Engram models whose weights (table included) are under this get
     # lazy-mode = off: the table stays in memory rather than being read from
@@ -260,6 +271,7 @@ class Config:
             "dest",
             "qwen_template",
             "nemochonk_template",
+            "video_ffmpeg_dir",
             "app_user_ini",
             "app_models_ini",
         ):
@@ -289,6 +301,7 @@ class ModelKind(Enum):
     EMBEDDED_MTP = auto()  # nextn in the model (Qwen): self-drafts, inherits [*]
     PAIRED = auto()  # no nextn, separate head exists (Gemma 4): spec-draft-model
     DSPARK = auto()  # no MTP, DSpark draft exists (Inkling): spec-draft-model
+    DFLASH = auto()  # no MTP, Llama.app paired a DFlash-family draft: spec-draft-model
     NGRAM = auto()  # no MTP at all: model-free ngram speculation fallback
     NO_SPEC = auto()  # embedding model; speculation is meaningless
     DECISION = auto()  # System One decision model (<arch>.decision.type): no generation
@@ -298,6 +311,9 @@ KIND_SPEC: dict[ModelKind, str] = {
     # Re-stated (not inherited) so the pairing is readable in one section.
     ModelKind.PAIRED: "draft-mtp",
     ModelKind.DSPARK: "draft-dspark",
+    # draft-dflash runs every DFlash-family draft (DFlash, DFlash2, DSpark,
+    # LiliCorr), taking the variant from the draft GGUF.
+    ModelKind.DFLASH: "draft-dflash",
     # Replaces the inherited draft-mtp, which would abort the load. No draft
     # model needed - it drafts from recent-context n-grams.
     ModelKind.NGRAM: "ngram-mod",
@@ -417,6 +433,41 @@ def nemochonk_template_overrides(
         )
         return {}
     return {"chat-template-file": str(cfg.nemochonk_template)}
+
+
+def model_overrides(name: str, cfg: Config) -> dict[str, str]:
+    """Per-model keys beyond the generic rules. Applied after them (template
+    effort and the Llama.app ctx-size drop included), so they win.
+
+    Muse Glimmer 1.5:
+    - reasoning-effort high, image-max-tokens 4096: Meta's GETTING_STARTED.md
+      and Unsloth's guide. Effort high or xhigh for coding and agents (the
+      template defaults to xhigh, Meta benchmarks at xhigh); images up to 4096
+      tokens where llama.cpp caps them at 1024.
+    - ctx-size 192K over the app's memory-sized default. Only the 13
+      full-attention layers grow with context (13 KiB/token at f16), so 192K
+      costs about 2.4 GiB.
+    - spec-draft-p-min 0.7: ends a DFlash draft at the first token the drafter
+      is under 70% sure of. Against p-min 0 over two prompts on the M5 Max:
+      70% fewer drafted tokens, tokens per verify step no lower (3.01 vs 2.91,
+      2.78 vs 2.34). t/s split one prompt each way under other load (34.6 vs
+      39.7, 33.9 vs 22.3), so speed is unmeasured; retest on an idle machine.
+    - video-ffmpeg-dir: see Config.video_ffmpeg_dir.
+    Meta also gives spec-draft-n-max 15 for its DFlash-2 drafter. On the M5 Max
+    it lost to Llama.app's 7 (same prompt: 23.2 vs 34.1 t/s, 409 vs 400 tokens
+    accepted for twice the drafted tokens), so the app's value stands."""
+    if "muse-glimmer" not in name.lower():
+        return {}
+    out = {
+        "reasoning-effort": "high",
+        "image-max-tokens": "4096",
+        "ctx-size": "196608",
+        "spec-draft-p-min": "0.7",
+    }
+    d = cfg.video_ffmpeg_dir
+    if (d / "ffmpeg").is_file() and (d / "ffprobe").is_file():
+        out["video-ffmpeg-dir"] = str(d)
+    return out
 
 
 def mtp_draft_overrides(name: str) -> dict[str, str]:
@@ -616,7 +667,7 @@ class Prober:
 
 
 # --------------------------------------------------------------------------
-# Model records. spec-draft-model only exists for PAIRED and DSPARK, so it
+# Model records. spec-draft-model only exists for PAIRED, DSPARK and DFLASH, so it
 # hangs off the record, not a side table.
 # --------------------------------------------------------------------------
 @dataclass
@@ -919,7 +970,8 @@ class Sync:
 
         twin marks a -no-mmproj twin - a second view of a model already counted -
         and hf a Llama.app model; both are left out of the summary counters.
-        draft is an MTP head the caller already paired (the app's own pairing).
+        draft is a draft the caller already paired (the app's own pairing): an
+        MTP head or a DFlash-family draft.
         """
         tags: list[str] = []
         quant = extract_quant(match)  # quant first, so a badge reads "Q6_K MTP vision"
@@ -950,6 +1002,7 @@ class Sync:
             overrides["reasoning-effort"] = effort
             overrides["reasoning-budget"] = str(self.cfg.effort_reasoning_budget)
         overrides.update(sampler_overrides(name))
+        overrides.update(model_overrides(name, self.cfg))
         if engram and weight_bytes < self.cfg.engram_resident_bytes:
             overrides["lazy-mode"] = "off"
         if not (twin or hf):
@@ -966,6 +1019,9 @@ class Sync:
             kind, tags = ModelKind.EMBEDDED_MTP, tags + ["MTP"]
             head = None
             overrides.update(mtp_draft_overrides(name))
+        elif draft is not None and draft.is_file() and self._is_dflash(draft):
+            # draft-mtp would reject a DFlash-family draft.
+            kind, tags, head = ModelKind.DFLASH, tags + ["DFlash"], draft
         else:
             key = normalise(match)
             head = draft or self.head_index.get(key)

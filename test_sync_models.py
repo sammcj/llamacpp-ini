@@ -94,5 +94,112 @@ class NemoChonkTemplateTest(unittest.TestCase):
         self.assertEqual(out, {})
 
 
+class AppDraftTest(unittest.TestCase):
+    """Llama.app pairs drafts itself (spec-draft-model in its models.ini). The
+    draft's arch decides the spec-type written over the app's: draft-mtp
+    rejects a DFlash-family draft."""
+
+    def finalise(self, draft_name: str):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = root / "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
+            draft = root / draft_name
+            for f in (model, draft):
+                f.write_bytes(gguf_bytes([]))
+            # No llama-gguf: probes fall back to the file-name conventions.
+            cfg = sm.Config(
+                src=root, dest=root / "farm", llama_gguf=str(root / "no-llama-gguf")
+            )
+            m = sm.Sync(cfg)._finalise(
+                "unsloth/Muse-Glimmer-1.5-30B-GGUF:Q4_K_XL",
+                model.name,
+                [model],
+                hf=True,
+                draft=draft,
+            )
+            return m, sm.section_body(m), draft
+
+    def test_dflash_draft_keeps_draft_dflash(self):
+        m, body, draft = self.finalise("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf")
+        self.assertIn("spec-type        = draft-dflash\n", body)
+        self.assertIn(f"spec-draft-model = {draft}\n", body)
+        self.assertIn("DFlash", m.tags)
+        self.assertNotIn("MTP", m.tags)
+
+    def test_mtp_head_stays_draft_mtp(self):
+        m, body, draft = self.finalise("mtp-Muse-Glimmer-1.5-30B.gguf")
+        self.assertIn("spec-type        = draft-mtp\n", body)
+        self.assertIn(f"spec-draft-model = {draft}\n", body)
+        self.assertIn("MTP", m.tags)
+
+
+GLIMMER_KEYS = {
+    "reasoning-effort": "high",
+    "image-max-tokens": "4096",
+    "ctx-size": "196608",
+    "spec-draft-p-min": "0.7",
+}
+
+
+class ModelOverridesTest(unittest.TestCase):
+    GLIMMER = "unsloth/Muse-Glimmer-1.5-30B-GGUF:Q4_K_XL"
+
+    def cfg(self, root: Path, ffmpeg: bool = True):
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        if ffmpeg:
+            for b in ("ffmpeg", "ffprobe"):
+                (bin_dir / b).write_text("")
+        return sm.Config(
+            src=root,
+            dest=root / "farm",
+            llama_gguf=str(root / "no-llama-gguf"),
+            video_ffmpeg_dir=bin_dir,
+        )
+
+    def test_muse_glimmer_gets_its_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self.cfg(Path(tmp))
+            self.assertEqual(
+                sm.model_overrides(self.GLIMMER, cfg),
+                {**GLIMMER_KEYS, "video-ffmpeg-dir": str(cfg.video_ffmpeg_dir)},
+            )
+
+    def test_no_ffmpeg_dir_without_the_binaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self.cfg(Path(tmp), ffmpeg=False)
+            self.assertEqual(sm.model_overrides(self.GLIMMER, cfg), GLIMMER_KEYS)
+
+    def test_other_models_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self.cfg(Path(tmp))
+            self.assertEqual(
+                sm.model_overrides("unsloth/Qwen4-35B-A3B-GGUF:Q5_K_XL", cfg), {}
+            )
+
+    def test_wins_over_generic_rules(self):
+        # The template rule gives "medium"; Llama.app models drop ctx-size.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = root / "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
+            model.write_bytes(
+                gguf_bytes(
+                    [
+                        (
+                            "tokenizer.chat_template",
+                            8,
+                            gguf_string("{{ reasoning_effort }}"),
+                        )
+                    ]
+                )
+            )
+            cfg = self.cfg(root)
+            m = sm.Sync(cfg)._finalise(self.GLIMMER, model.name, [model], hf=True)
+        self.assertEqual(m.overrides["reasoning-effort"], "high")
+        self.assertEqual(m.overrides["reasoning-budget"], "-1")
+        self.assertEqual(m.overrides["ctx-size"], "196608")
+        self.assertEqual(m.overrides["spec-draft-p-min"], "0.7")
+
+
 if __name__ == "__main__":
     unittest.main()
