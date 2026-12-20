@@ -126,6 +126,15 @@ pr_state() {
 }
 
 [[ -d "${REPO}/.git" ]] || die "llama.cpp repo not found at ${REPO}"
+# The build number is `git rev-list --count HEAD`, which a shallow clone undercounts.
+# Llama.app skips any llama binary below its pinned build number and silently runs
+# its own prebuilt instead, so the history must be complete.
+if [[ "$(git -C "${REPO}" rev-parse --is-shallow-repository)" == true ]]; then
+  echo "Unshallowing ${REPO} so the build number is correct..."
+  git -C "${REPO}" fetch --unshallow origin || die "could not unshallow ${REPO}"
+  # Heads are unchanged, so the marker would skip the rebuild that fixes the number.
+  rm -f "${MARKER}"
+fi
 # First run on a host: create the worktree. Its starting commit does not matter,
 # since checkout -B below resets the branch to origin/master every run. Prune first
 # so a worktree whose directory was deleted does not block re-adding the path.
@@ -328,6 +337,8 @@ done
 # ~/.local/bin/llama (`llama serve`) and only accepts a real file at or above its
 # pinned build number. Full build, because `cmake --install` installs every
 # target and fails on any that were not built.
+[[ -f "${SCRIPT_DIR}/CMakeUserPresets.json" ]] \
+  || die "CMakeUserPresets.json missing from ${SCRIPT_DIR} (a global gitignore may have kept it out of git)"
 ln -sfn "${SCRIPT_DIR}/CMakeUserPresets.json" "${WORKTREE}/CMakeUserPresets.json"
 
 # Re-resolve OpenSSL on every configure. LLAMA_OPENSSL defaults ON, and CMake
@@ -342,7 +353,7 @@ if ssl_prefix="$(brew --prefix openssl@3 2>/dev/null)" && [[ -d "${ssl_prefix}" 
   ssl_opts+=(-DOPENSSL_ROOT_DIR="${ssl_prefix}")
 fi
 
-# The preset points CMAKE_OSX_SYSROOT at CommandLineTools/SDKs/MacOSX.sdk, which
+# CMake can pick CommandLineTools/SDKs/MacOSX.sdk as the sysroot, which
 # a CLT update repointed to a 27.0 SDK on 2026-09-11 while xcode-select still
 # resolves the Xcode ld (ld-1267). That ld rejects the new SDK's tbd files
 # ("unknown architecture: arm64e.x1-macos"). Ask the toolchain xcode-select
@@ -356,7 +367,9 @@ fi
 echo "Building all targets (preset: local)..."
 (cd "${WORKTREE}" && cmake --preset local "${ssl_opts[@]}" "${sdk_opts[@]}" >/dev/null) \
   || die "cmake configure failed"
-cmake --build "${WORKTREE}/build" -j \
+# Explicit job count: the preset leaves the generator to each build dir, and a bare
+# -j under Makefiles runs unlimited jobs, which LTO links turn into swap on 16 GB.
+cmake --build "${WORKTREE}/build" -j "$(sysctl -n hw.ncpu)" \
   || die "build failed"
 
 # Llama.app serves from ~/.local/bin/llama. Quit it before the install replaces
