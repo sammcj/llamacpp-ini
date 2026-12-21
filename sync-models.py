@@ -143,21 +143,35 @@ class Config:
     ckpt_checkpoints: str = "32"  # ctx-checkpoints for models over ckpt_gb
     ckpt_ctx_size: int = 131072  # ctx-size for models over ckpt_gb (128K)
 
-    # --- Chat template fix for Qwen 3.5+ (env: QWEN_CHAT_TEMPLATE) ------------
+    # --- Chat template fixes for Qwen 3.5+ (env: QWEN_CHAT_TEMPLATE for 3.x,
+    # QWEN4_CHAT_TEMPLATE for 4.x) ---------------------------------------------
     # The templates shipped inside Qwen 3.5+ GGUFs are broken (tool calls and
     # thinking blocks); point those models at the corrected jinja instead.
     qwen_template: Path = field(
         default=Path.home()
         / "git"
         / "Qwen-Fixed-Chat-Templates"
+        / "qwen3"
         / "chat_template.jinja",
         metadata={"env": "QWEN_CHAT_TEMPLATE", "conv": Path},
     )
-    qwen_template_min: tuple[int, int] = (3, 5)  # lowest Qwen version that gets it
-    # First version it must NOT reach: Qwen4 renders tool results as their own
-    # <|im_start|>tool turn and reads an `effort` variable; the 3.x fix would
-    # send tool results in the old <tool_response> shape.
-    qwen_template_max: tuple[int, int] = (4, 0)
+    # Qwen4's own template renders the same prompt but fails requests: it raises
+    # on effort "medium" and "max", and on enable_thinking=false while any other
+    # effort is set, which the reasoning-effort written below always does.
+    qwen4_template: Path = field(
+        default=Path.home()
+        / "git"
+        / "Qwen-Fixed-Chat-Templates"
+        / "qwen4"
+        / "chat_template.jinja",
+        metadata={"env": "QWEN4_CHAT_TEMPLATE", "conv": Path},
+    )
+    qwen_template_min: tuple[int, int] = (3, 5)  # lowest Qwen version that gets one
+    # Where the 4.x file takes over: Qwen4 renders tool results as their own
+    # <|im_start|>tool turn, the 3.x fix in the old <tool_response> shape.
+    qwen4_template_min: tuple[int, int] = (4, 0)
+    # First version neither file may reach: each family changed the wire format.
+    qwen_template_max: tuple[int, int] = (5, 0)
 
     # --- Chat template for NemoChonk (env: NEMOCHONK_CHAT_TEMPLATE) -----------
     # AtomicChat's NemoChonk GGUFs embed a stripped template with no [THINK] or
@@ -270,6 +284,7 @@ class Config:
             "src",
             "dest",
             "qwen_template",
+            "qwen4_template",
             "nemochonk_template",
             "video_ffmpeg_dir",
             "app_user_ini",
@@ -409,7 +424,10 @@ def template_overrides(name: str, cfg: Config) -> dict[str, str]:
     ver = qwen_version(name)
     if ver is None or not cfg.qwen_template_min <= ver < cfg.qwen_template_max:
         return {}
-    return {"chat-template-file": str(cfg.qwen_template)}
+    qwen4 = ver >= cfg.qwen4_template_min
+    return {
+        "chat-template-file": str(cfg.qwen4_template if qwen4 else cfg.qwen_template)
+    }
 
 
 def nemochonk_template_overrides(
@@ -891,7 +909,7 @@ class Sync:
         self.size_tiered = 0
         self.engram = 0
         self.effort = 0
-        self.warned_template = False
+        self.warned_templates: set[str] = set()
 
     # -- classification helpers ------------------------------------------------
     def _is_head(self, g: Path) -> bool:
@@ -921,16 +939,17 @@ class Sync:
         """Qwen 3.5+ chat-template fix, dropped if the jinja file is absent -
         pointing chat-template-file at a missing path aborts the model load."""
         out = template_overrides(name, self.cfg)
-        if "chat-template-file" in out and not self.cfg.qwen_template.is_file():
-            if not self.warned_template:
-                print(
-                    f"warning: chat template '{self.cfg.qwen_template}' not found; "
-                    "Qwen 3.5+ models keep their built-in template.",
-                    file=sys.stderr,
-                )
-                self.warned_template = True
-            out.pop("chat-template-file")
-        return out
+        path = out.get("chat-template-file")
+        if path is None or Path(path).is_file():
+            return out
+        if path not in self.warned_templates:
+            print(
+                f"warning: chat template '{path}' not found; "
+                "the Qwen models that use it keep their built-in template.",
+                file=sys.stderr,
+            )
+            self.warned_templates.add(path)
+        return {}
 
     def _unique_name(self, desired: str, suffix: str, prefix: str) -> str:
         """A free farm name: the bare name, else <prefix>_<desired>, else a
@@ -1070,13 +1089,29 @@ class Sync:
         self._finalise(twin, files[0].name, files, twin=True)
 
     # -- passes ----------------------------------------------------------------
-    def _update_template_repo(self) -> None:
+    def _template_repos(self) -> list[Path]:
+        """The git checkouts holding the Qwen templates, once each. Looks at the
+        template's folder and the one above it (the repo keeps one folder per
+        family), no higher, so a template kept elsewhere never pulls some
+        unrelated enclosing repo."""
+        repos: list[Path] = []
+        for template in (self.cfg.qwen_template, self.cfg.qwen4_template):
+            for d in template.parents[:2]:
+                if (d / ".git").exists():
+                    if d not in repos:
+                        repos.append(d)
+                    break
+        return repos
+
+    def _update_template_repos(self) -> None:
         """Pull the latest Qwen chat-template fixes before wiring models to them.
         Non-fatal: offline, a dirty checkout, or a plain non-git dir just means
         the template already on disk is used."""
-        repo = self.cfg.qwen_template.parent
-        if not (repo / ".git").exists():
-            return
+        for repo in self._template_repos():
+            self._pull(repo)
+
+    @staticmethod
+    def _pull(repo: Path) -> None:
         try:
             r = subprocess.run(
                 ["git", "-C", str(repo), "pull", "--ff-only", "--quiet"],
@@ -1345,6 +1380,7 @@ class Sync:
             f";   KV cache upgrade below {c.small_kv_gb} GB: {c.small_kv_qwen} (Qwen) / {c.small_kv_other} (others)\n"
             f";   above {c.ckpt_gb} GB: ctx-checkpoints = {c.ckpt_checkpoints}, ctx-size = {c.ckpt_ctx_size}\n"
             f";   Qwen {c.qwen_template_min[0]}.{c.qwen_template_min[1]}+ chat-template-file = {c.qwen_template}\n"
+            f";   Qwen {c.qwen4_template_min[0]}.{c.qwen4_template_min[1]}+ chat-template-file = {c.qwen4_template}\n"
             f";   reasoning-effort templates: reasoning-budget = {c.effort_reasoning_budget}\n"
             "; Not listed here: diffusion-arch models (router cannot load them - see\n"
             "; .generated/diffusion-models.tsv, run under llama-diffusion-cli) and non-DSpark\n"
@@ -1449,7 +1485,7 @@ class Sync:
             print(f"{n_hf} Llama.app Hugging Face model(s) configured.")
 
     def run(self) -> None:
-        self._update_template_repo()
+        self._update_template_repos()
         self._check_src()
         self._clean_dest()
         self._index_heads()
@@ -1490,7 +1526,13 @@ def parse_args() -> argparse.Namespace:
         "--qwen-template",
         dest="qwen_template",
         type=Path,
-        help="chat template jinja for Qwen 3.5+ (env QWEN_CHAT_TEMPLATE)",
+        help="chat template jinja for Qwen 3.5 to 3.x (env QWEN_CHAT_TEMPLATE)",
+    )
+    ap.add_argument(
+        "--qwen4-template",
+        dest="qwen4_template",
+        type=Path,
+        help="chat template jinja for Qwen 4.x (env QWEN4_CHAT_TEMPLATE)",
     )
     return ap.parse_args()
 

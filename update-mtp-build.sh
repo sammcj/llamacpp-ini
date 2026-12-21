@@ -12,6 +12,8 @@ set -euo pipefail
 #
 # Usage: ./update-mtp-build.sh    (nothing changed: prompts to rebuild anyway on a
 #                                  terminal, skips silently when non-interactive)
+#
+# Every run also pulls the Qwen chat templates and refreshes the model presets.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="${LLAMA_REPO:-${HOME}/git/llama.cpp}"
@@ -144,6 +146,23 @@ if [[ ! -d "${WORKTREE}" ]]; then
   git -C "${REPO}" worktree add -q --detach "${WORKTREE}" origin/master \
     || die "could not create worktree at ${WORKTREE}"
 fi
+
+# sync-models.py pulls the template repo, then rewrites the presets to match. A bare
+# git pull is not enough: upstream has moved the files before, and a preset pointing
+# at a missing template aborts the model load. Runs ahead of the already-built skip so
+# templates update without a new build, and ahead of the Llama.app restart, which is
+# when the app reads the presets. The subshell keeps the host's sync thresholds (as
+# in run-llama-server.sh) out of the build.
+sync_presets() (
+  host_env="${SCRIPT_DIR}/$(hostname -s).env"
+  if [[ -f "${host_env}" ]]; then
+    # shellcheck source=/dev/null
+    source "${host_env}" || exit 1
+  fi
+  "${SCRIPT_DIR}/sync-models.py"
+)
+echo "Updating chat templates and model presets..."
+sync_presets || echo "warning: template and preset sync failed; continuing with the existing ones." >&2
 
 echo "Fetching origin/master and ${#EXTRA_PRS[@]} extra PR(s)..."
 fetch_args=(origin master)

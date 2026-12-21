@@ -23,7 +23,7 @@ set -euo pipefail
 LABEL="${1:?usage: bench-prefill.sh <label>}"
 BIN="${SERVER_BIN:-/Users/samm/git/llama.cpp-pr27836/build/bin/llama-server}"
 MODEL="${MTP_MODEL:-${HOME}/git/sammcj/llamacpp-ini/models/Qwen3.8-Flash-Next-MTP-Merged-GGUF/Qwen3.8-Flash-Next-MTP-UD-IQ4_XS-00001-of-00004.gguf}"
-TEMPLATE="${HOME}/git/Qwen-Fixed-Chat-Templates/chat_template.jinja"
+TEMPLATE="${HOME}/git/Qwen-Fixed-Chat-Templates/qwen3/chat_template.jinja"
 # Committed prompts, not /tmp: a temp cleanup emptied the old directory and the run
 # silently sent empty bodies. Regenerate with bench-prompts/generate.py only when
 # you also intend to re-baseline, since every arm must see byte-identical prompts.

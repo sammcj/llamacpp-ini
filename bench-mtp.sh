@@ -30,7 +30,7 @@ ROUNDS="${3:-1}"
 MODEL="${MTP_MODEL:-${HOME}/git/sammcj/llamacpp-ini/models/Qwen3.8-Flash-Next-MTP-Merged-GGUF/Qwen3.8-Flash-Next-MTP-UD-IQ4_XS-00001-of-00004.gguf}"
 NGEN="${NGEN:-400}"
 PORT="${PORT:-8919}"
-TEMPLATE="${HOME}/git/Qwen-Fixed-Chat-Templates/chat_template.jinja"
+TEMPLATE="${HOME}/git/Qwen-Fixed-Chat-Templates/qwen3/chat_template.jinja"
 
 for b in "${BIN_A}" "${BIN_B}"; do
   [[ -x "${b}" ]] || { echo "not executable: ${b}" >&2; exit 1; }

@@ -22,7 +22,7 @@ set -euo pipefail
 LABEL="${1:?usage: bench-decode.sh <label>}"
 BIN="${SERVER_BIN:-/Users/samm/git/llama.cpp-pr27836/build/bin/llama-server}"
 MODEL="${MTP_MODEL:-${HOME}/git/sammcj/llamacpp-ini/models/Qwen3.8-Flash-Next-MTP-Merged-GGUF/Qwen3.8-Flash-Next-MTP-UD-IQ4_XS-00001-of-00004.gguf}"
-TEMPLATE="${HOME}/git/Qwen-Fixed-Chat-Templates/chat_template.jinja"
+TEMPLATE="${HOME}/git/Qwen-Fixed-Chat-Templates/qwen3/chat_template.jinja"
 OUT="/tmp/claude/decode-${LABEL}.txt"
 LOG="/tmp/claude/decode-${LABEL}.log"
 PORT="${PORT:-8973}"

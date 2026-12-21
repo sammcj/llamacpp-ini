@@ -19,7 +19,7 @@ set -euo pipefail
 
 BIN="${SERVER_BIN:?set SERVER_BIN to the llama-server to test}"
 MODEL="${MTP_MODEL:-${HOME}/git/sammcj/llamacpp-ini/models/Qwen3.8-Flash-Next-MTP-Merged-GGUF/Qwen3.8-Flash-Next-MTP-UD-IQ4_XS-00001-of-00004.gguf}"
-TEMPLATE="${HOME}/git/Qwen-Fixed-Chat-Templates/chat_template.jinja"
+TEMPLATE="${HOME}/git/Qwen-Fixed-Chat-Templates/qwen3/chat_template.jinja"
 OUT="${1:-/private/tmp/claude-501/chat.txt}"
 LOG="${OUT%.txt}.log"
 PORT="${PORT:-8961}"

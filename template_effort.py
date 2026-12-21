@@ -2,7 +2,7 @@
 
 Templates that read `reasoning_effort` get a default level instead of a
 thinking token budget. The level is "medium" when the template accepts it,
-else "high". Qwen4's template, for one, raises on "medium" and every request
+else "high". Qwen4's stock template, for one, raises on "medium" and every request
 would fail if the server passed it as the default.
 
 Acceptance is decided by rendering the template with Jinja2, because

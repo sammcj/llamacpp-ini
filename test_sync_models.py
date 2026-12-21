@@ -49,6 +49,66 @@ class SamplerTest(unittest.TestCase):
         )
 
 
+class QwenTemplateTest(unittest.TestCase):
+    """Qwen 3.x and Qwen4 have different wire formats, so each family gets its
+    own jinja. A path that does not exist aborts the load, so it is never written."""
+
+    def sync(self, root: Path, *existing: str):
+        for family in existing:
+            (root / family).mkdir()
+            (root / family / "chat_template.jinja").write_text("")
+        return sm.Sync(
+            sm.Config(
+                src=root,
+                dest=root / "farm",
+                llama_gguf=str(root / "no-llama-gguf"),
+                qwen_template=root / "qwen3" / "chat_template.jinja",
+                qwen4_template=root / "qwen4" / "chat_template.jinja",
+            )
+        )
+
+    def test_each_family_gets_its_own_template(self):
+        cases = {
+            "Qwen3-Embedding-4B.i1-Q5_K_M": None,
+            "Qwen3.5-9B": "qwen3",
+            "Qwen3.8-27B-UD-Q5_K_XL": "qwen3",
+            "Qwen3.8-Flash-Next-MTP-Merged-GGUF": "qwen3",
+            "unsloth/Qwen4-35B-A3B-GGUF:Q5_K_XL": "qwen4",
+            "Qwen4.1-35B": "qwen4",
+            "Qwen5-35B": None,
+            "gemma-4-31B-it-Q8_0": None,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sync = self.sync(root, "qwen3", "qwen4")
+            for name, family in cases.items():
+                with self.subTest(name=name):
+                    want = (
+                        {
+                            "chat-template-file": str(
+                                root / family / "chat_template.jinja"
+                            )
+                        }
+                        if family
+                        else {}
+                    )
+                    self.assertEqual(sync._template_overrides(name), want)
+
+    def test_missing_file_only_drops_its_own_family(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sync = self.sync(Path(tmp), "qwen3")
+            self.assertEqual(sync._template_overrides("Qwen4-35B-A3B"), {})
+            self.assertIn("chat-template-file", sync._template_overrides("Qwen3.8-27B"))
+
+    def test_finds_the_checkout_above_a_family_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sync = self.sync(root, "qwen3", "qwen4")
+            self.assertEqual(sync._template_repos(), [])
+            (root / ".git").mkdir()
+            self.assertEqual(sync._template_repos(), [root])
+
+
 class NemoChonkTemplateTest(unittest.TestCase):
     STRIPPED = (
         "{{ bos_token }}{% for m in messages %}[INST]{{ m.content }}[/INST]{% endfor %}"
