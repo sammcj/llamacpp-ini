@@ -2,10 +2,11 @@
 
 Applied to the `~/git/llama.cpp-pr27836` worktree by `update-mtp-build.sh`, after the `EXTRA_PRS` merges and before the build. They live here rather than as uncommitted edits or stashes because `checkout -B` rebuilds the branch from master on every run and would discard either one - silently, in the case of the checkpoint offset.
 
-Regenerate after changing them by hand:
+Regenerate after changing them by hand. The script leaves patches staged, so stage the edit and diff the index (a plain `git diff` misses staged changes, and an unstaged edit trips the next run's dirty-tree check):
 
-    git -C ~/git/llama.cpp-pr27836 diff -- tools/server/server-context.cpp > patches/0001-server-context-local.patch
-    git -C ~/git/llama.cpp-pr27836 diff -- common/speculative.cpp > patches/0005-speculative-mtp-zero-carrier.patch
+    git -C ~/git/llama.cpp-pr27836 add -- tools/server/server-context.cpp common/speculative.cpp
+    git -C ~/git/llama.cpp-pr27836 diff --cached -- tools/server/server-context.cpp > patches/0001-server-context-local.patch
+    git -C ~/git/llama.cpp-pr27836 diff --cached -- common/speculative.cpp > patches/0005-speculative-mtp-zero-carrier.patch
 
 If two patches ever touch the same file, regenerate them one hunk at a time (stage the other first, then `git diff` gives only the unstaged hunk). On 2026-10-17 a `--3way` fallback on one patch silently dropped another's hunk in the same file, so the script now stops if any patch is missing from the tree after applying.
 
@@ -35,9 +36,11 @@ Retired with #28092: without its extended `load()` signature, #28992 merges in i
 
 ## 0005-speculative-mtp-zero-carrier.patch
 
-Four lines, in `common/speculative.cpp`. Port of [#28333](https://github.com/ggml-org/llama.cpp/pull/28333), which no longer merges after master moved draft-mtp onto `llama_batch_ext` (#29385, #29601).
+One block, in `common/speculative.cpp`. Port of [#28333](https://github.com/ggml-org/llama.cpp/pull/28333), which no longer merges after master moved draft-mtp onto `llama_batch_ext` (#29385, #29601).
 
 **Zero the MTP carrier at sequence start.** `pending_h` holds the last target embedding per sequence and feeds the first token of the next catch-up batch. Nothing cleared it when a slot started a new request, so the first draft of a fresh sequence used the previous request's hidden state and identical deterministic requests could produce different tokens against a long-lived server. Drop when #28333 lands or rebases onto master.
+
+The zeroing must run before `llama_set_embeddings_nextn_rows()` uploads `pending_h`. [#31927](https://github.com/ggml-org/llama.cpp/pull/31927) (2026-11-09) added that upload ahead of the token loop where the patch used to zero, so on the device-row path the patch applied but had no effect until it was moved on 2026-12-24.
 
 ## 0006-server-task-full-restore-lcp.patch (retired 2026-11-16)
 

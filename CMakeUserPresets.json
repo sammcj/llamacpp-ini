@@ -7,10 +7,15 @@
       "binaryDir": "${sourceDir}/build",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "CMAKE_C_FLAGS": "-w",
+        "CMAKE_CXX_FLAGS": "-w",
         "CMAKE_INSTALL_PREFIX": "$env{HOME}/.local",
         "CMAKE_INSTALL_RPATH": "@loader_path/../lib",
         "GGML_METAL": "ON",
         "GGML_METAL_EMBED_LIBRARY": "ON",
+        "GGML_METAL_NDEBUG": "ON",
+        "OpenMP_ROOT": "/opt/homebrew/opt/libomp",
         "GGML_NATIVE": "ON",
         "GGML_LTO": "ON"
       }
