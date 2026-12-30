@@ -63,6 +63,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import plistlib
 import re
 import shutil
 import socket
@@ -133,7 +134,7 @@ class Config:
     )  # under this: upgrade KV cache
     ckpt_gb: int = field(
         default=80, metadata={"env": "SIZE_CKPT_GB", "conv": int}
-    )  # over this: cap ctx + checkpoints
+    )  # over this: fewer ctx-checkpoints
 
     # --- What each size tier writes (the override values themselves) ----------
     small_kv_qwen: str = (
@@ -141,7 +142,6 @@ class Config:
     )
     small_kv_other: str = "f16"  # KV cache type for every other model under small_kv_gb
     ckpt_checkpoints: str = "32"  # ctx-checkpoints for models over ckpt_gb
-    ckpt_ctx_size: int = 131072  # ctx-size for models over ckpt_gb (128K)
 
     # --- Chat template fixes for Qwen 3.5+ (env: QWEN_CHAT_TEMPLATE for 3.x,
     # QWEN4_CHAT_TEMPLATE for 4.x) ---------------------------------------------
@@ -234,6 +234,12 @@ class Config:
         / "models.ini",
         metadata={"env": "LLAMA_APP_MODELS_INI", "conv": Path},
     )
+    # The app's preferences: the context picker's choices. The sync adds the [*]
+    # ctx-size for models without one and leaves the rest alone.
+    app_prefs: Path = field(
+        default=Path.home() / "Library" / "Preferences" / "app.llama.Llama.plist",
+        metadata={"env": "LLAMA_APP_PREFS", "conv": Path},
+    )
 
     @property
     def small_kv_bytes(self) -> int:
@@ -289,6 +295,7 @@ class Config:
             "video_ffmpeg_dir",
             "app_user_ini",
             "app_models_ini",
+            "app_prefs",
         ):
             object.__setattr__(self, name, Path(os.path.abspath(getattr(self, name))))
 
@@ -359,6 +366,33 @@ DECISION_OVERRIDES: dict[str, str] = {
     "cache-ram": "0",
 }
 
+# The [*] chat default fits no embedding model. 0 = the context length in the GGUF.
+# EmbeddingGemma and bge must read an input in one ubatch, so ubatch-size (512 by
+# default) caps it, and batch-size (default 2048) caps ubatch-size. All three keys
+# are set because Llama.app copies ctx-size, even 0, into the two batch sizes.
+EMBED_OVERRIDES: dict[str, str] = {
+    "ctx-size": "0",
+    "batch-size": "4096",
+    "ubatch-size": "4096",
+}
+# Models whose GGUF overstates the model card's context (256K and 40K).
+EMBED_MODEL_OVERRIDES: dict[str, dict[str, str]] = {
+    "embeddinggemma-2": {
+        "ctx-size": "8192",
+        "batch-size": "8192",
+        "ubatch-size": "8192",
+    },
+    "qwen3-embedding": {"ctx-size": "32768"},
+}
+
+
+def embed_overrides(name: str) -> dict[str, str]:
+    out = dict(EMBED_OVERRIDES)
+    for key, values in EMBED_MODEL_OVERRIDES.items():
+        if key in name.lower():
+            out.update(values)
+    return out
+
 
 # --------------------------------------------------------------------------
 # Size tiers as data: predicate -> ini overrides. Later tiers win on key clash.
@@ -380,10 +414,7 @@ SIZE_TIERS: list[SizeTier] = [
     SizeTier(
         "ckpt",
         lambda b, c: b > c.ckpt_bytes,
-        lambda _n, c: {
-            "ctx-checkpoints": c.ckpt_checkpoints,
-            "ctx-size": str(c.ckpt_ctx_size),
-        },
+        lambda _n, c: {"ctx-checkpoints": c.ckpt_checkpoints},
     ),
 ]
 
@@ -455,16 +486,13 @@ def nemochonk_template_overrides(
 
 def model_overrides(name: str, cfg: Config) -> dict[str, str]:
     """Per-model keys beyond the generic rules. Applied after them (template
-    effort and the Llama.app ctx-size drop included), so they win.
+    effort included), so they win.
 
     Muse Glimmer 1.5:
     - reasoning-effort high, image-max-tokens 4096: Meta's GETTING_STARTED.md
       and Unsloth's guide. Effort high or xhigh for coding and agents (the
       template defaults to xhigh, Meta benchmarks at xhigh); images up to 4096
       tokens where llama.cpp caps them at 1024.
-    - ctx-size 192K over the app's memory-sized default. Only the 13
-      full-attention layers grow with context (13 KiB/token at f16), so 192K
-      costs about 2.4 GiB.
     - spec-draft-p-min 0.7: ends a DFlash draft at the first token the drafter
       is under 70% sure of. Against p-min 0 over two prompts on the M5 Max:
       70% fewer drafted tokens, tokens per verify step no lower (3.01 vs 2.91,
@@ -479,7 +507,6 @@ def model_overrides(name: str, cfg: Config) -> dict[str, str]:
     out = {
         "reasoning-effort": "high",
         "image-max-tokens": "4096",
-        "ctx-size": "196608",
         "spec-draft-p-min": "0.7",
     }
     d = cfg.video_ffmpeg_dir
@@ -814,8 +841,8 @@ def iter_ggufs(src: Path):
 
 
 # [*] keys folded into Llama.app's Hugging Face sections. Not the rest of [*]:
-# ctx-size would pin the app's memory-sized context, and the KV / speculation
-# keys are chosen per model by the app or by this script.
+# the KV / speculation keys are chosen per model by the app or by this script, and
+# ctx-size here would lock the app's context picker (see save_app_ctx_pick).
 HF_STAR_KEYS = (
     "ctx-checkpoints",
     "cache-ram",
@@ -865,6 +892,37 @@ def parse_ini(text: str) -> dict[str, dict[str, str]]:
         key, val = line.split("=", 1)
         cur[key.strip()] = re.sub(r"\s+;.*$", "", val).strip()
     return sections
+
+
+def app_ctx_picks(prefs: Path) -> set[str]:
+    """Models with a context size picked in Llama.app; other chat models get 32K."""
+    try:
+        with prefs.open("rb") as f:
+            return set(plistlib.load(f).get("selectedCtxTiers", {}))
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError, plistlib.InvalidFileException) as e:
+        print(f"warning: cannot read '{prefs}': {e}", file=sys.stderr)
+        return set()
+
+
+def save_app_ctx_pick(prefs: Path, name: str, ctx: str) -> bool:
+    """Save ctx as the model's choice in Llama.app's context picker, where it can
+    still be changed. Through defaults, not the file: macOS caches preferences
+    and would write its own copy back over an edit."""
+    cmd = ["defaults", "write", str(prefs.with_suffix("")), "selectedCtxTiers"]
+    try:
+        subprocess.run(
+            [*cmd, "-dict-add", name, "-int", ctx],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"warning: context of '{name}' not saved: {e}", file=sys.stderr)
+        return False
+    return True
 
 
 def flatten_for_app(router_ini: str) -> str:
@@ -1008,10 +1066,6 @@ class Sync:
             weight_bytes += f.stat().st_size
 
         overrides = size_overrides(name, weight_bytes, self.cfg)
-        if hf:
-            # The ckpt tier's ctx-size only lowers the farm's [*] default; the
-            # app sizes its own context to fit memory.
-            overrides.pop("ctx-size", None)
         sized = bool(overrides)
         overrides.update(self._template_overrides(name))
         overrides.update(nemochonk_template_overrides(name, files, self.cfg))
@@ -1057,6 +1111,7 @@ class Sync:
                     overrides["spec-draft-p-min"] = "0"
             elif is_embed:
                 kind = ModelKind.NO_SPEC
+                overrides.update(embed_overrides(name))
             else:
                 kind, tags = ModelKind.NGRAM, tags + ["ngram"]
 
@@ -1378,7 +1433,7 @@ class Sync:
             "; + the override helpers); read it there rather than a copy that drifts.\n"
             "; Host-specific values in effect for this run:\n"
             f";   KV cache upgrade below {c.small_kv_gb} GB: {c.small_kv_qwen} (Qwen) / {c.small_kv_other} (others)\n"
-            f";   above {c.ckpt_gb} GB: ctx-checkpoints = {c.ckpt_checkpoints}, ctx-size = {c.ckpt_ctx_size}\n"
+            f";   above {c.ckpt_gb} GB: ctx-checkpoints = {c.ckpt_checkpoints}\n"
             f";   Qwen {c.qwen_template_min[0]}.{c.qwen_template_min[1]}+ chat-template-file = {c.qwen_template}\n"
             f";   Qwen {c.qwen4_template_min[0]}.{c.qwen4_template_min[1]}+ chat-template-file = {c.qwen4_template}\n"
             f";   reasoning-effort templates: reasoning-budget = {c.effort_reasoning_budget}\n"
@@ -1434,8 +1489,7 @@ class Sync:
         if not dest.parent.is_dir():
             return
         # Hugging Face sections are merged by the app into its own sections.
-        # Only the HF_STAR_KEYS subset of [*] is folded in, so the app's
-        # memory-sized ctx-size (and its context picker) survive.
+        # Only the HF_STAR_KEYS subset of [*] is folded in.
         router = self.cfg.router_ini.read_text()
         star = parse_ini(router).get("*", {})
 
@@ -1459,6 +1513,24 @@ class Sync:
             )
         dest.write_text(flatten_for_app(router) + hf)
         print(f"Llama.app preset: {dest}")
+        self._default_app_ctx(star.get("ctx-size"))
+
+    def _default_app_ctx(self, ctx: str | None) -> None:
+        """Give [*] ctx-size to the app's models that have no context of their
+        own: neither a ctx-size override nor a choice in the app's picker."""
+        if ctx is None:
+            return
+        picked = app_ctx_picks(self.cfg.app_prefs)
+        saved = [
+            m.name
+            for m in self.models
+            if m.hf
+            and "ctx-size" not in m.overrides
+            and m.name not in picked
+            and save_app_ctx_pick(self.cfg.app_prefs, m.name, ctx)
+        ]
+        if saved:
+            print(f"Llama.app context set to {ctx}: {', '.join(saved)}")
 
     def _summary(self) -> None:
         farm = [m for m in self.models if not m.hf]

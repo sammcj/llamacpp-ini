@@ -1,10 +1,12 @@
 """Run: uv run --with jinja2 python -m unittest test_sync_models"""
 
 import importlib.util
+import plistlib
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from test_template_effort import gguf_bytes, gguf_string
 
@@ -196,7 +198,6 @@ class AppDraftTest(unittest.TestCase):
 GLIMMER_KEYS = {
     "reasoning-effort": "high",
     "image-max-tokens": "4096",
-    "ctx-size": "196608",
     "spec-draft-p-min": "0.7",
 }
 
@@ -238,7 +239,7 @@ class ModelOverridesTest(unittest.TestCase):
             )
 
     def test_wins_over_generic_rules(self):
-        # The template rule gives "medium"; Llama.app models drop ctx-size.
+        # The template rule gives "medium".
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             model = root / "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
@@ -257,8 +258,100 @@ class ModelOverridesTest(unittest.TestCase):
             m = sm.Sync(cfg)._finalise(self.GLIMMER, model.name, [model], hf=True)
         self.assertEqual(m.overrides["reasoning-effort"], "high")
         self.assertEqual(m.overrides["reasoning-budget"], "-1")
-        self.assertEqual(m.overrides["ctx-size"], "196608")
+        self.assertNotIn("ctx-size", m.overrides)  # would lock the app's picker
         self.assertEqual(m.overrides["spec-draft-p-min"], "0.7")
+
+
+class ContextSizeTest(unittest.TestCase):
+    """Llama.app models: per-model ctx-size, else the app's pick, else [*]."""
+
+    NAME = "org/chat:Q4_K_M"
+
+    def sync(self, picks: dict | None, **overrides: str):
+        """-> (the model's models.user.ini section, picks saved to the app)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefs = root / "prefs.plist"
+            if picks is not None:
+                prefs.write_bytes(plistlib.dumps({"selectedCtxTiers": picks}))
+            cfg = sm.Config(
+                src=root,
+                llama_gguf=str(root / "no-llama-gguf"),
+                app_user_ini=root / "models.user.ini",
+                app_prefs=prefs,
+            )
+            router = root / "router.ini"
+            router.write_text("[*]\nctx-size = 131072 ; default\n")
+            sync = sm.Sync(cfg)
+            sync.models = [
+                sm.Model(
+                    name=self.NAME,
+                    kind=sm.ModelKind.NGRAM,
+                    overrides={k.replace("_", "-"): v for k, v in overrides.items()},
+                    hf=True,
+                )
+            ]
+            with (
+                mock.patch.object(sm.Config, "router_ini", router),
+                mock.patch.object(sm.subprocess, "run") as run,
+            ):
+                sync._write_app_user_ini()
+            section = sm.parse_ini(cfg.app_user_ini.read_text())[self.NAME]
+            return section, [c.args[0][-4:] for c in run.call_args_list]
+
+    def test_unpicked_model_gets_the_default_in_the_picker(self):
+        for picks in ({"org/other:Q8_0": 65536}, {}, None):
+            section, saved = self.sync(picks)
+            self.assertNotIn("ctx-size", section)  # would lock the picker
+            self.assertEqual(saved, [["-dict-add", self.NAME, "-int", "131072"]])
+
+    def test_app_pick_is_kept(self):
+        section, saved = self.sync({self.NAME: 65536})
+        self.assertNotIn("ctx-size", section)
+        self.assertEqual(saved, [])
+
+    def test_model_override_wins(self):
+        section, saved = self.sync({}, ctx_size="196608")
+        self.assertEqual(section["ctx-size"], "196608")
+        self.assertEqual(saved, [])
+
+    def test_large_models_are_not_pinned(self):
+        cfg = sm.Config()
+        self.assertEqual(
+            sm.size_overrides("big", cfg.ckpt_bytes + 1, cfg),
+            {"ctx-checkpoints": cfg.ckpt_checkpoints},
+        )
+
+    def test_embedding_models_get_their_own_context(self):
+        cases = {
+            # name: (ctx-size, ubatch-size)
+            "unsloth/bge-small-en-v1.5-GGUF:F16": ("0", "4096"),
+            "embeddinggemma-2-UD-Q6_K_XL-no-mmproj": ("8192", "8192"),
+            "Qwen3-Embedding-4B.i1-Q5_K_M": ("32768", "4096"),
+        }
+        probe = sm.ProbeResult(
+            nextn=False,
+            head=False,
+            diffusion=False,
+            embed=True,
+            dflash=False,
+            decision=False,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f = root / "embed.gguf"
+            f.write_bytes(gguf_bytes([]))
+            sync = sm.Sync(sm.Config(src=root, llama_gguf=str(root / "none")))
+            for name, (ctx, ubatch) in cases.items():
+                with (
+                    self.subTest(name),
+                    mock.patch.object(sync.prober, "probe", return_value=probe),
+                ):
+                    m = sync._finalise(name, f.name, [f])
+                    self.assertEqual(m.kind, sm.ModelKind.NO_SPEC)
+                    self.assertEqual(m.overrides["ctx-size"], ctx)
+                    self.assertEqual(m.overrides["batch-size"], ubatch)
+                    self.assertEqual(m.overrides["ubatch-size"], ubatch)
 
 
 if __name__ == "__main__":
