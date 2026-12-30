@@ -16,6 +16,8 @@ Syncs, then starts the router on `127.0.0.1`. `SKIP_SYNC=1` skips the sync; `./s
 
 `./run-llama-server.sh --bonsai` runs Ternary-Bonsai-2-27B on the PrismML fork (`~/git/llama.cpp-prismml`, override with `PRISMML_SERVER_BIN`) at `127.0.0.1:8081` (`BONSAI_PORT`), beside the router. Its PQ2_0 / PTQ1_0 quants don't load in upstream llama.cpp, so sync keeps them out of the router.
 
+`./run-splash.py [extra splash serve args]` picks a downloaded model with fzf and serves it with [splash](https://github.com/incoai/splash) instead. It lists the GGUF and MLX models in the Hugging Face cache and `MODELS_SRC` whose architecture splash supports, with `--max-context 128K` (override with `SPLASH_CONTEXT`).
+
 Diffusion models (dream, llada, diffusion-gemma) can't load in llama-server. They're excluded from the router and listed in `.generated/diffusion-models.tsv` for use with `llama-diffusion-cli`.
 
 Decision models (GLiDE, vllm-d3) are served on `/v1/systemone` rather than chat completions. See [DECISION_MODELS.md](DECISION_MODELS.md) for how to query them.
